@@ -1,0 +1,579 @@
+package engine
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+)
+
+type Options struct {
+	// MemtableBytes is the size at which the memtable is flushed (default 4 MiB).
+	MemtableBytes int64
+	// L0Trigger is the number of L0 files that starts a compaction (default 4).
+	L0Trigger int
+	// TableBytes is the target size of L1 files (default 4 MiB).
+	TableBytes uint64
+	// NoSync acknowledges writes before they reach the disk. A process crash
+	// loses nothing; a power failure can lose recent writes.
+	NoSync bool
+	// NoGroupCommit gives every write its own fsync. It exists to measure
+	// what group commit saves.
+	NoGroupCommit bool
+}
+
+// Stats are cumulative counters.
+type Stats struct {
+	Commits, Syncs, Flushes, Compactions atomic.Int64
+	BloomSkips, BlockReads               atomic.Int64
+}
+
+const (
+	maxGroup      = 512
+	maxGroupBytes = 4 << 20
+	stallFactor   = 3 // writes wait when L0 reaches stallFactor*L0Trigger files
+)
+
+type writeRequest struct {
+	batch   *Batch
+	txn     bool   // fail if a written key changed after snapSeq
+	snapSeq uint64 // snapshot the transaction read from
+	done    chan error
+}
+
+// DB is safe for concurrent use.
+type DB struct {
+	dir   string
+	opts  Options
+	stats Stats
+
+	// mu guards the fields below. A memtable is only replaced with mu held, so
+	// a reader holding it gets memtables, files and visible that agree.
+	mu        sync.RWMutex
+	cond      *sync.Cond
+	mem, imm  *memtable
+	immLogNum uint64 // once imm is flushed, logs below this are obsolete
+	version   *version
+	snapshots map[*Snapshot]struct{}
+	fatal     error
+	closed    bool
+
+	visible  atomic.Uint64 // newest committed sequence number
+	nextFile atomic.Uint64
+
+	manifestMu sync.Mutex
+	logNum     uint64
+	flushedSeq uint64
+
+	log       *wal // owned by the committer
+	writes    chan *writeRequest
+	closing   chan struct{}
+	committer sync.WaitGroup
+	workers   sync.WaitGroup
+}
+
+// Open opens or creates a database, replaying the log if it was not closed
+// cleanly. Only one process may have a directory open at a time.
+func Open(dir string, opts *Options) (*DB, error) {
+	db := &DB{
+		dir:       dir,
+		writes:    make(chan *writeRequest),
+		closing:   make(chan struct{}),
+		snapshots: map[*Snapshot]struct{}{},
+	}
+	if opts != nil {
+		db.opts = *opts
+	}
+	if db.opts.MemtableBytes <= 0 {
+		db.opts.MemtableBytes = 4 << 20
+	}
+	if db.opts.L0Trigger <= 0 {
+		db.opts.L0Trigger = 4
+	}
+	if db.opts.TableBytes == 0 {
+		db.opts.TableBytes = 4 << 20
+	}
+	db.cond = sync.NewCond(&db.mu)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	if err := db.recover(); err != nil {
+		if db.version != nil {
+			db.version.unref()
+		}
+		return nil, err
+	}
+	db.committer.Add(1)
+	go db.commitLoop()
+	db.workers.Add(2)
+	go db.flushLoop()
+	go db.compactLoop()
+	return db, nil
+}
+
+func (db *DB) openTables(nums []uint64) ([]*table, error) {
+	var ts []*table
+	for _, n := range nums {
+		t, err := openTable(tablePath(db.dir, n), n, &db.stats)
+		if err != nil {
+			closeTables(ts)
+			return nil, err
+		}
+		ts = append(ts, t)
+	}
+	return ts, nil
+}
+
+func closeTables(ts []*table) {
+	for _, t := range ts {
+		t.file.Close()
+	}
+}
+
+func (db *DB) recover() error {
+	m, err := readManifest(db.dir)
+	if err != nil {
+		return err
+	}
+	db.nextFile.Store(m.NextFile)
+	db.logNum, db.flushedSeq = m.LogNum, m.LastSeq
+	l0, err := db.openTables(m.L0)
+	if err != nil {
+		return err
+	}
+	l1, err := db.openTables(m.L1)
+	if err != nil {
+		closeTables(l0)
+		return err
+	}
+	db.version = newVersion(l0, l1)
+
+	logs, err := db.cleanDir(m)
+	if err != nil {
+		return err
+	}
+	db.mem = newMemtable()
+	seq := m.LastSeq
+	torn, gap := false, false
+	for _, n := range logs {
+		t, err := replayWAL(logPath(db.dir, n), func(first uint64, ops []op) {
+			// A torn frame may only be the last thing ever written. Logs
+			// after it must be empty, as when recovery itself crashed.
+			gap = gap || torn
+			db.apply(first, ops)
+			seq = max(seq, first+uint64(len(ops))-1)
+		})
+		if err != nil {
+			return err
+		}
+		if gap {
+			return fmt.Errorf("%w: a log before %d is damaged", ErrCorrupt, n)
+		}
+		torn = torn || t
+	}
+	db.visible.Store(seq)
+
+	// Persist what was replayed, then switch to a fresh log.
+	var added []*table
+	it := db.mem.iterator()
+	if it.first(); it.valid() {
+		if added, err = db.writeTables(it, &versionFilter{boundaries: []uint64{seq}}, 0); err != nil {
+			return err
+		}
+	}
+	num := db.newFileNum()
+	if db.log, err = createWAL(logPath(db.dir, num), num); err != nil {
+		closeTables(added)
+		return err
+	}
+	db.mem = newMemtable()
+	err = db.install(func(v *version) ([]*table, []*table) {
+		return append(added, v.l0...), v.l1
+	}, num, seq, nil)
+	if err != nil {
+		db.log.close()
+		return err
+	}
+	return db.removeOldLogs(num)
+}
+
+// cleanDir deletes files left behind by a crash and returns the logs to replay.
+func (db *DB) cleanDir(m *manifest) ([]uint64, error) {
+	files, err := os.ReadDir(db.dir)
+	if err != nil {
+		return nil, err
+	}
+	var logs []uint64
+	for _, f := range files {
+		path := filepath.Join(db.dir, f.Name())
+		ext := filepath.Ext(path)
+		if f.Name() == "MANIFEST.tmp" {
+			if err := os.Remove(path); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		n, err := strconv.ParseUint(strings.TrimSuffix(f.Name(), ext), 10, 64)
+		if err != nil || ext != ".sst" && ext != ".wal" {
+			continue
+		}
+		if n >= db.nextFile.Load() {
+			db.nextFile.Store(n + 1)
+		}
+		switch {
+		case ext == ".wal" && n >= m.LogNum:
+			logs = append(logs, n)
+		case ext == ".wal", !slices.Contains(m.L0, n) && !slices.Contains(m.L1, n):
+			if err := os.Remove(path); err != nil {
+				return nil, err
+			}
+		}
+	}
+	slices.Sort(logs)
+	return logs, nil
+}
+
+func (db *DB) newFileNum() uint64 { return db.nextFile.Add(1) - 1 }
+
+func (db *DB) apply(first uint64, ops []op) {
+	for i, o := range ops {
+		db.mem.add(entry{key: o.key, seq: first + uint64(i), kind: o.kind, value: o.value})
+	}
+}
+
+func (db *DB) Put(key, value []byte) error {
+	b := new(Batch)
+	b.Put(key, value)
+	return db.Write(b)
+}
+
+func (db *DB) Delete(key []byte) error {
+	b := new(Batch)
+	b.Delete(key)
+	return db.Write(b)
+}
+
+// Write applies a batch atomically and returns once it is durable.
+func (db *DB) Write(b *Batch) error { return db.submit(&writeRequest{batch: b}) }
+
+func (db *DB) submit(r *writeRequest) error {
+	if r.batch.Len() == 0 {
+		return nil
+	}
+	if err := r.batch.validate(); err != nil {
+		return err
+	}
+	r.done = make(chan error, 1)
+	select {
+	case db.writes <- r:
+		return <-r.done
+	case <-db.closing:
+		return ErrClosed
+	}
+}
+
+// commitLoop is the only writer. While one fsync runs, other writers queue up;
+// the next round takes all of them and pays for a single fsync.
+func (db *DB) commitLoop() {
+	defer db.committer.Done()
+	for {
+		var group []*writeRequest
+		select {
+		case r := <-db.writes:
+			group = append(group, r)
+		case <-db.closing:
+			return
+		}
+		size := group[0].batch.size()
+	gather:
+		for !db.opts.NoGroupCommit && len(group) < maxGroup && size < maxGroupBytes {
+			select {
+			case r := <-db.writes:
+				group = append(group, r)
+				size += r.batch.size()
+			default:
+				break gather
+			}
+		}
+		db.commitGroup(group)
+	}
+}
+
+func reply(group []*writeRequest, err error) {
+	for _, r := range group {
+		r.done <- err
+	}
+}
+
+func (db *DB) commitGroup(group []*writeRequest) {
+	if err := db.makeRoom(); err != nil {
+		reply(group, err)
+		return
+	}
+
+	next := db.visible.Load() + 1
+	var accepted []*writeRequest
+	var firsts []uint64
+	written := map[string]struct{}{}
+	hasTxn := slices.ContainsFunc(group, func(r *writeRequest) bool { return r.txn })
+	for _, r := range group {
+		if r.txn {
+			if err := db.checkConflicts(r, written); err != nil {
+				r.done <- err
+				continue
+			}
+		}
+		if hasTxn {
+			for _, o := range r.batch.ops {
+				written[string(o.key)] = struct{}{}
+			}
+		}
+		db.log.add(next, r.batch.ops)
+		accepted, firsts = append(accepted, r), append(firsts, next)
+		next += uint64(r.batch.Len())
+	}
+	if len(accepted) == 0 {
+		return
+	}
+	if err := db.log.commit(!db.opts.NoSync); err != nil {
+		// After a failed write or fsync the state of the log is unknown, so
+		// no later write may be acknowledged.
+		err = fmt.Errorf("engine: log write failed: %w", err)
+		db.setFatal(err)
+		reply(accepted, err)
+		return
+	}
+	if !db.opts.NoSync {
+		db.stats.Syncs.Add(1)
+	}
+	db.stats.Commits.Add(int64(len(accepted)))
+	for i, r := range accepted {
+		db.apply(firsts[i], r.batch.ops)
+	}
+	db.visible.Store(next - 1)
+	reply(accepted, nil)
+}
+
+// checkConflicts implements first-committer-wins: a transaction aborts if any
+// key it writes has changed since its snapshot.
+func (db *DB) checkConflicts(r *writeRequest, written map[string]struct{}) error {
+	for _, o := range r.batch.ops {
+		if _, ok := written[string(o.key)]; ok {
+			return ErrConflict
+		}
+		e, ok, err := db.lookup(o.key, maxSeq)
+		if err != nil {
+			return err
+		}
+		if ok && e.seq > r.snapSeq {
+			return ErrConflict
+		}
+	}
+	return nil
+}
+
+// makeRoom rotates a full memtable, waiting if flushes or compactions lag.
+func (db *DB) makeRoom() error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if db.fatal == nil && db.mem.bytes.Load() < db.opts.MemtableBytes {
+		return nil
+	}
+	for db.fatal == nil && !db.closed && (db.imm != nil || len(db.version.l0) >= stallFactor*db.opts.L0Trigger) {
+		db.cond.Wait()
+	}
+	if db.fatal != nil {
+		return db.fatal
+	}
+	if db.closed {
+		return ErrClosed
+	}
+	next, err := db.rotateLog()
+	if err != nil {
+		db.fatal = fmt.Errorf("engine: log rotation failed: %w", err)
+		db.cond.Broadcast()
+		return db.fatal
+	}
+	db.log = next
+	db.imm, db.mem, db.immLogNum = db.mem, newMemtable(), next.num
+	db.cond.Broadcast()
+	return nil
+}
+
+func (db *DB) rotateLog() (*wal, error) {
+	// The old log must be durable before a newer one can hold data.
+	if db.opts.NoSync {
+		if err := db.log.file.Sync(); err != nil {
+			return nil, err
+		}
+	}
+	num := db.newFileNum()
+	next, err := createWAL(logPath(db.dir, num), num)
+	if err != nil {
+		return nil, err
+	}
+	if err := syncDir(db.dir); err != nil {
+		next.close()
+		return nil, err
+	}
+	db.log.close()
+	return next, nil
+}
+
+func (db *DB) setFatal(err error) {
+	db.mu.Lock()
+	if db.fatal == nil {
+		db.fatal = err
+	}
+	db.cond.Broadcast()
+	db.mu.Unlock()
+}
+
+type readState struct {
+	mem, imm *memtable
+	version  *version
+	seq      uint64
+}
+
+func (db *DB) acquire() (readState, error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	if db.closed {
+		return readState{}, ErrClosed
+	}
+	s := readState{db.mem, db.imm, db.version, db.visible.Load()}
+	s.version.refs.Add(1)
+	return s, nil
+}
+
+// lookup finds the newest version of key at or below seq; maxSeq means the
+// latest committed state.
+func (db *DB) lookup(key []byte, seq uint64) (entry, bool, error) {
+	s, err := db.acquire()
+	if err != nil {
+		return entry{}, false, err
+	}
+	defer s.version.unref()
+	seq = min(seq, s.seq)
+	if e, ok := s.mem.get(key, seq); ok {
+		return e, true, nil
+	}
+	if s.imm != nil {
+		if e, ok := s.imm.get(key, seq); ok {
+			return e, true, nil
+		}
+	}
+	return s.version.get(key, seq)
+}
+
+func (db *DB) get(key []byte, seq uint64) ([]byte, error) {
+	e, ok, err := db.lookup(key, seq)
+	if err != nil {
+		return nil, err
+	}
+	if !ok || e.kind == kindDelete {
+		return nil, ErrNotFound
+	}
+	return append([]byte{}, e.value...), nil
+}
+
+// Get returns the latest committed value, or ErrNotFound.
+func (db *DB) Get(key []byte) ([]byte, error) { return db.get(key, maxSeq) }
+
+// Scan calls fn for each live key in [start, end) in order, all from one
+// consistent state, until fn returns false. A nil end means no upper bound.
+// The slices passed to fn must not be modified or kept.
+func (db *DB) Scan(start, end []byte, fn func(key, value []byte) bool) error {
+	return db.scan(start, end, maxSeq, fn)
+}
+
+func (db *DB) scan(start, end []byte, seq uint64, fn func(key, value []byte) bool) error {
+	s, err := db.acquire()
+	if err != nil {
+		return err
+	}
+	defer s.version.unref()
+	seq = min(seq, s.seq)
+	its := []iterator{s.mem.iterator()}
+	if s.imm != nil {
+		its = append(its, s.imm.iterator())
+	}
+	for _, t := range s.version.tables() {
+		if end != nil && bytes.Compare(t.smallest, end) >= 0 || bytes.Compare(t.largest, start) < 0 {
+			continue
+		}
+		its = append(its, t.iterator())
+	}
+	m := &mergeIterator{its: its}
+	var last []byte
+	seen := false
+	for m.seek(start, maxSeq); m.valid(); m.next() {
+		e := m.entry()
+		if end != nil && bytes.Compare(e.key, end) >= 0 {
+			break
+		}
+		if e.seq > seq || seen && bytes.Equal(e.key, last) {
+			continue
+		}
+		last, seen = append(last[:0], e.key...), true
+		if e.kind == kindPut && !fn(e.key, e.value) {
+			break
+		}
+	}
+	return m.err()
+}
+
+// Snapshot is a frozen view of the database. Release it when done, so that
+// compaction can discard the versions it was holding.
+type Snapshot struct {
+	db  *DB
+	seq uint64
+}
+
+func (db *DB) Snapshot() *Snapshot {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	s := &Snapshot{db: db, seq: db.visible.Load()}
+	db.snapshots[s] = struct{}{}
+	return s
+}
+
+func (s *Snapshot) Get(key []byte) ([]byte, error) { return s.db.get(key, s.seq) }
+
+func (s *Snapshot) Scan(start, end []byte, fn func(key, value []byte) bool) error {
+	return s.db.scan(start, end, s.seq, fn)
+}
+
+func (s *Snapshot) Release() {
+	s.db.mu.Lock()
+	delete(s.db.snapshots, s)
+	s.db.mu.Unlock()
+}
+
+func (db *DB) Stats() *Stats { return &db.stats }
+
+// Close waits for background work. Unflushed writes stay in the log and are
+// replayed by the next Open.
+func (db *DB) Close() error {
+	db.mu.Lock()
+	if db.closed {
+		db.mu.Unlock()
+		return ErrClosed
+	}
+	db.closed = true
+	close(db.closing)
+	db.cond.Broadcast()
+	db.mu.Unlock()
+	db.committer.Wait()
+	db.workers.Wait()
+
+	err := errors.Join(db.fatal, db.log.file.Sync(), db.log.close())
+	db.version.unref()
+	return err
+}

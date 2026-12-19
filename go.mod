@@ -1,6 +1,6 @@
-module KV_Store
+module github.com/mahmoudmaftah/Persistent-KV-Store-Engine-in-Golang
 
-go 1.21.3
+go 1.22
 
 require github.com/igrmk/treemap/v2 v2.0.1
 
