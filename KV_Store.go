@@ -49,6 +49,8 @@ type KVStore interface {
 }
 
 type MyKvStore struct {
+	// mu protects the memtable, the WAL and the loaded SSTs.
+	mu sync.RWMutex
 	// Maximum number of Loaded SST files.
 	sstM       *mySSTManager
 	loadCount  int
@@ -94,10 +96,10 @@ func (kv *MyKvStore) Start() error {
 	// Create a wait group.
 	wg := &sync.WaitGroup{}
 
+	wg.Add(2)
 	go func(wg *sync.WaitGroup) error {
 		defer wg.Done()
 
-		wg.Add(1)
 		// Load the WAL file into memory.
 		err := kv.memDB.Load()
 		if err != nil {
@@ -109,7 +111,6 @@ func (kv *MyKvStore) Start() error {
 
 	go func(wg *sync.WaitGroup) error {
 		defer wg.Done()
-		wg.Add(1)
 		// Load the SST files into memory.
 		if err := kv.sstM.LoadALL(); err != nil {
 			return err
@@ -253,6 +254,8 @@ func (kv *MyKvStore) CheckIfFlush() error {
 }
 
 func (kv *MyKvStore) Stop() error {
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
 	// Flush the main memory to SST files.
 	fmt.Println("Stopping the rwina...")
 	err := kv.memDB.Close()
@@ -269,6 +272,13 @@ func (kv *MyKvStore) Stop() error {
 }
 
 func (kv *MyKvStore) Get(key string) (string, error) {
+	kv.mu.RLock()
+	defer kv.mu.RUnlock()
+	return kv.get(key)
+}
+
+// get must be called with kv.mu held.
+func (kv *MyKvStore) get(key string) (string, error) {
 
 	// First look in the main memory.
 	// If not found, look in the SST files.
@@ -298,6 +308,8 @@ func (kv *MyKvStore) Get(key string) (string, error) {
 }
 
 func (kv *MyKvStore) Set(key string, val string) error {
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
 	defer kv.CheckIfFlush()
 	if err := kv.memDB.SetM(key, val); err != nil {
 		return err
@@ -306,9 +318,11 @@ func (kv *MyKvStore) Set(key string, val string) error {
 }
 
 func (kv *MyKvStore) Del(key string) (string, error) {
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
 	defer kv.CheckIfFlush()
 
-	s, err := kv.Get(key)
+	s, err := kv.get(key)
 	if err != nil {
 		return "", err
 	}
@@ -316,8 +330,6 @@ func (kv *MyKvStore) Del(key string) (string, error) {
 	//fmt.Println("Key found in main memory, deleting...")
 	// This means that we have the key with the corresponding value in our dataBase.
 	err1 := kv.memDB.DelM1(key)
-
-	fmt.Println("Ennnnnd")
 
 	if err1 != nil {
 		return "", err1

@@ -3,7 +3,6 @@ package main
 import (
 	"errors"
 	"io"
-	"sync"
 
 	"github.com/igrmk/treemap/v2"
 )
@@ -24,7 +23,6 @@ type PersistentCacheMemory interface {
 
 // Use as default name : mydb.wal
 type PersMem struct {
-	mu    sync.RWMutex
 	store *treemap.TreeMap[string, Tuple]
 	wal   *WALFile
 }

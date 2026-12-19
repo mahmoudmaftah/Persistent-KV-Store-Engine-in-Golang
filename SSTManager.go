@@ -336,291 +336,115 @@ func (m *mySSTManager) Search(key string) (string, error) {
 	return res, nil
 }
 
-// This function will merge two SST files into one, based on their indices.
+// readSST returns every record of an SST file in key order.
+func readSST(path string) ([]FileRecord, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	var magic, version, count uint64
+	for _, v := range []*uint64{&magic, &version, &count} {
+		if err := binary.Read(file, binary.LittleEndian, v); err != nil {
+			return nil, err
+		}
+	}
+	if magic != magicNumber || version != sysVers {
+		return nil, fmt.Errorf("%s: not a compatible SST file", path)
+	}
+
+	var records []FileRecord
+	for i := uint64(0); i < count; i++ {
+		var length int64
+		if err := binary.Read(file, binary.BigEndian, &length); err != nil {
+			return nil, err
+		}
+		data := make([]byte, length)
+		if _, err := io.ReadFull(file, data); err != nil {
+			return nil, err
+		}
+		var r FileRecord
+		if err := json.Unmarshal(data, &r); err != nil {
+			return nil, err
+		}
+		records = append(records, r)
+	}
+	return records, nil
+}
+
+// mergeRecords merges two sorted runs. When both contain a key, only the
+// record of the newer run survives.
+func mergeRecords(older, newer []FileRecord) []FileRecord {
+	out := make([]FileRecord, 0, len(older)+len(newer))
+	i, j := 0, 0
+	for i < len(older) && j < len(newer) {
+		switch {
+		case older[i].Key < newer[j].Key:
+			out = append(out, older[i])
+			i++
+		case older[i].Key > newer[j].Key:
+			out = append(out, newer[j])
+			j++
+		default:
+			out = append(out, newer[j])
+			i++
+			j++
+		}
+	}
+	out = append(out, older[i:]...)
+	return append(out, newer[j:]...)
+}
+
+// MergeSST merges SST i (older) and SST j (newer) into SST i/2.
 func (m *mySSTManager) MergeSST(i, j uint64) error {
-
-	// Open the two SST files.
-	file1, err := os.OpenFile(fmt.Sprintf("%s/SST%d.sst", directory, i), os.O_RDWR|os.O_CREATE, 0644)
+	name := func(n uint64, e string) string { return fmt.Sprintf("%s/SST%d%s", directory, n, e) }
+	older, err := readSST(name(i, ".sst"))
 	if err != nil {
 		return err
 	}
-	defer file1.Close()
-
-	file2, err := os.OpenFile(fmt.Sprintf("%s/SST%d.sst", directory, j), os.O_RDWR|os.O_CREATE, 0644)
+	newer, err := readSST(name(j, ".sst"))
 	if err != nil {
 		return err
 	}
-	defer file2.Close()
+	merged := mergeRecords(older, newer)
 
-	// Create a new SST file with a temporary extension.
-	file3, err := os.OpenFile(fmt.Sprintf("%s/SST%d%s", directory, i/2, ext), os.O_RDWR|os.O_CREATE, 0644)
+	out, err := os.Create(name(i/2, ext))
 	if err != nil {
 		return err
 	}
-	defer file3.Close()
-
-	// Read magic number
-	var magic1 uint64
-	if err := binary.Read(file1, binary.LittleEndian, &magic1); err != nil {
-		return err
-	}
-
-	var magic2 uint64
-	if err := binary.Read(file2, binary.LittleEndian, &magic2); err != nil {
-		return err
-	}
-
-	if magic1 != magic2 || magic1 != magicNumber {
-		panic("Invalid SST files")
-	}
-
-	// Read system version
-	var sysVersion1 uint64
-	if err := binary.Read(file1, binary.LittleEndian, &sysVersion1); err != nil {
-		return err
-	}
-	var sysVersion2 uint64
-	if err := binary.Read(file2, binary.LittleEndian, &sysVersion2); err != nil {
-		return err
-	}
-
-	if sysVersion1 != sysVersion2 || sysVersion1 != sysVers {
-		panic("Non Compatible SST files (Check the system version)")
-	}
-
-	// Read number of records
-	var numRecords1 uint64
-	if err := binary.Read(file1, binary.LittleEndian, &numRecords1); err != nil {
-		return err
-	}
-	var numRecords2 uint64
-	if err := binary.Read(file2, binary.LittleEndian, &numRecords2); err != nil {
-		return err
-	}
-
-	var totalRecords uint64 = numRecords1 + numRecords2
-
-	// Write magic number:
-	if err := binary.Write(file3, binary.LittleEndian, magicNumber); err != nil {
-		return err
-	}
-
-	// Write system version:
-	if err := binary.Write(file3, binary.LittleEndian, sysVersion1); err != nil {
-		return err
-	}
-
-	// Write the number of records:
-
-	if err := binary.Write(file3, binary.LittleEndian, totalRecords); err != nil {
-		return err
-	}
-
-	// Set two pointers to the beginning of the two files.
-	// We will read the records from the two files and write them to the third file in the same order.
-
-	f1 := uint64(0)
-	f2 := uint64(0)
-	// Read records
-
-	// Read the first record from the first file.
-	var length1 int64
-	if err := binary.Read(file1, binary.BigEndian, &length1); err != nil {
-		return err
-	}
-
-	// Read the record data
-	data1 := make([]byte, length1)
-	_, err = io.ReadFull(file1, data1)
-	if err != nil {
-		return err
-	}
-
-	// Unmarshal the JSON data into a WALRecord
-	var record1 FileRecord
-	err = json.Unmarshal(data1, &record1)
-	if err != nil {
-		return err
-	}
-
-	// Read the first record from the second file.
-	var length2 int64
-	if err := binary.Read(file2, binary.BigEndian, &length2); err != nil {
-		return err
-	}
-
-	// Read the record data
-	data2 := make([]byte, length2)
-	_, err = io.ReadFull(file2, data2)
-	if err != nil {
-		return err
-	}
-
-	// Unmarshal the JSON data into a WALRecord
-	var record2 FileRecord
-	err = json.Unmarshal(data2, &record2)
-	if err != nil {
-		return err
-	}
-
-	for f1 < numRecords1 && f2 < numRecords2 {
-
-		if record1.Key < record2.Key {
-			// Write the length of the record
-			if err := binary.Write(file3, binary.BigEndian, int64(length1)); err != nil {
-				return err
-			}
-
-			// Write the record data
-			_, err = file3.Write(data1)
-			if err != nil {
-				return err
-			}
-
-			// Read the next record from the first file.
-			if err := binary.Read(file1, binary.BigEndian, &length1); err != nil {
-				if err.Error() == "EOF" {
-					f1++
-					continue
-				}
-			}
-
-			// Read the record data
-			data1 = make([]byte, length1)
-			_, err = io.ReadFull(file1, data1)
-			if err != nil {
-				return err
-			}
-
-			// Unmarshal the JSON data into a WALRecord
-			err = json.Unmarshal(data1, &record1)
-			if err != nil {
-				return err
-			}
-
-			f1++
-		} else {
-
-			// Write the length of the record
-			if err := binary.Write(file3, binary.BigEndian, int64(length2)); err != nil {
-				return err
-			}
-
-			// Write the record data
-			_, err = file3.Write(data2)
-			if err != nil {
-				return err
-			}
-
-			// Read the next record from the second file.
-			if err := binary.Read(file2, binary.BigEndian, &length2); err != nil {
-				if err.Error() == "EOF" {
-					f2++
-					continue
-				}
-			}
-
-			// Read the record data
-			data2 = make([]byte, length2)
-			_, err = io.ReadFull(file2, data2)
-			if err != nil {
-				return err
-			}
-
-			// Unmarshal the JSON data into a WALRecord
-			err = json.Unmarshal(data2, &record2)
-			if err != nil {
-				return err
-			}
-
-			f2++
-		}
-	}
-
-	//fmt.Println("mmmmmmmmmmmmmmmmmmmmmmmmmmm")
-
-	// Write the remaining records from the first file.
-	for f1 < numRecords1 {
-		// Write the length of the record
-		if err := binary.Write(file3, binary.BigEndian, int64(length1)); err != nil {
+	defer out.Close()
+	for _, v := range []uint64{magicNumber, sysVers, uint64(len(merged))} {
+		if err := binary.Write(out, binary.LittleEndian, v); err != nil {
 			return err
 		}
-
-		// Write the record data
-		_, err = file3.Write(data1)
+	}
+	for _, r := range merged {
+		data, err := json.Marshal(r)
 		if err != nil {
 			return err
 		}
-
-		// Read the next record from the first file.
-		if err := binary.Read(file1, binary.BigEndian, &length1); err != nil {
-			if err.Error() == "EOF" {
-				break
-			}
-		}
-
-		// Read the record data
-		data1 = make([]byte, length1)
-		_, err = io.ReadFull(file1, data1)
-		if err != nil {
+		if err := binary.Write(out, binary.BigEndian, int64(len(data))); err != nil {
 			return err
 		}
-
+		if _, err := out.Write(data); err != nil {
+			return err
+		}
 	}
-
-	// Write the remaining records from the second file.
-	for f2 < numRecords2 {
-		// Write the length of the record
-		if err := binary.Write(file3, binary.BigEndian, int64(length2)); err != nil {
-			return err
-		}
-
-		// Write the record data
-		_, err = file3.Write(data2)
-		if err != nil {
-			return err
-		}
-
-		// Read the next record from the second file.
-		if err := binary.Read(file2, binary.BigEndian, &length2); err != nil {
-			if err.Error() == "EOF" {
-				break
-			}
-		}
-
-		// Read the record data
-		data2 = make([]byte, length2)
-		_, err = io.ReadFull(file2, data2)
-		if err != nil {
-			return err
-		}
-
-	}
-
-	//fmt.Println("mmmmmmmmmmmmmmmmmmmmmmmmmmm")
-	// Close the tree files.
-	file1.Close()
-	file2.Close()
-	file3.Close()
-
-	// Delete the two files.
-	if err := os.Remove(fmt.Sprintf("%s/SST%d.sst", directory, j)); err != nil {
+	if err := out.Sync(); err != nil {
 		return err
 	}
-	
-	if err := os.Remove(fmt.Sprintf("%s/SST%d.sst", directory, i)); err != nil {
+	if err := out.Close(); err != nil {
 		return err
 	}
 
-	// Rename the third file.
-	i = i / 2
-	oldName := fmt.Sprintf("%s/SST%d%s", directory, i, ext)
-	newfileName := fmt.Sprintf("%s/SST%d.sst", directory, i)
-	if err := os.Rename(oldName, newfileName); err != nil {
+	if err := os.Remove(name(j, ".sst")); err != nil {
 		return err
 	}
-
-	return nil
+	if err := os.Remove(name(i, ".sst")); err != nil {
+		return err
+	}
+	return os.Rename(name(i/2, ext), name(i/2, ".sst"))
 }
 
 // WriteToSST writes the records to the SST file.
