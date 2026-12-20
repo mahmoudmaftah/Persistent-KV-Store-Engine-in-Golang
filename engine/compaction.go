@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 )
+
+const levelRatio = 10 // size of a level relative to the one above
 
 // boundaries lists the sequence numbers readers may use, newest first.
 func (db *DB) boundaries() []uint64 {
@@ -27,22 +30,25 @@ func (db *DB) boundaries() []uint64 {
 
 // install publishes a new set of files: manifest first, then memory. onSwap
 // runs under the lock, together with the switch to the new version.
-func (db *DB) install(edit func(*version) (l0, l1 []*table), logNum, lastSeq uint64, onSwap func()) error {
+func (db *DB) install(edit func(*levels), logNum, lastSeq uint64, onSwap func()) error {
 	db.manifestMu.Lock()
 	defer db.manifestMu.Unlock()
 	old := db.version // only install replaces it, and installs are serialized
-	l0, l1 := edit(old)
-	next := newVersion(l0, l1)
+	files := old.levels
+	edit(&files)
+	next := newVersion(files)
 	m := &manifest{
+		Format:   manifestFormat,
 		NextFile: db.nextFile.Load(),
 		LogNum:   max(logNum, db.logNum),
 		LastSeq:  max(lastSeq, db.flushedSeq),
 	}
-	for _, t := range l0 {
-		m.L0 = append(m.L0, t.num)
-	}
-	for _, t := range l1 {
-		m.L1 = append(m.L1, t.num)
+	live := map[*table]bool{}
+	for i, ts := range files {
+		for _, t := range ts {
+			m.Levels[i] = append(m.Levels[i], t.num)
+			live[t] = true
+		}
 	}
 	if err := writeManifest(db.dir, m); err != nil {
 		next.unref()
@@ -50,7 +56,7 @@ func (db *DB) install(edit func(*version) (l0, l1 []*table), logNum, lastSeq uin
 	}
 	db.logNum, db.flushedSeq = m.LogNum, m.LastSeq
 	for _, t := range old.tables() {
-		if !slices.Contains(l0, t) && !slices.Contains(l1, t) {
+		if !live[t] {
 			t.obsolete.Store(true)
 		}
 	}
@@ -153,9 +159,7 @@ func (db *DB) flush(imm *memtable, logNum uint64) error {
 	if err != nil {
 		return err
 	}
-	err = db.install(func(v *version) ([]*table, []*table) {
-		return append(added, v.l0...), v.l1
-	}, logNum, lastSeq, func() { db.imm = nil })
+	err = db.install(func(l *levels) { l[0] = append(added, l[0]...) }, logNum, lastSeq, func() { db.imm = nil })
 	if err != nil {
 		return err
 	}
@@ -185,8 +189,10 @@ func (db *DB) compactLoop() {
 	defer db.workers.Done()
 	for {
 		db.mu.Lock()
-		for len(db.version.l0) < db.opts.L0Trigger && !db.closed && db.fatal == nil {
+		level := db.pickLevel(db.version)
+		for level < 0 && !db.closed && db.fatal == nil {
 			db.cond.Wait()
+			level = db.pickLevel(db.version)
 		}
 		if db.closed || db.fatal != nil {
 			db.mu.Unlock()
@@ -195,7 +201,7 @@ func (db *DB) compactLoop() {
 		v := db.version
 		v.refs.Add(1)
 		db.mu.Unlock()
-		err := db.compact(v)
+		err := db.compact(v, level)
 		v.unref()
 		if err != nil {
 			db.setFatal(fmt.Errorf("engine: compaction failed: %w", err))
@@ -204,11 +210,50 @@ func (db *DB) compactLoop() {
 	}
 }
 
-// compact merges all of v's L0 files with the L1 files they overlap. Nothing
-// older lies below L1, so tombstones no reader needs disappear here.
-func (db *DB) compact(v *version) error {
-	lo, hi := v.l0[0].smallest, v.l0[0].largest
-	for _, t := range v.l0 {
+// levelTarget is the size above which a level is compacted into the next one.
+func (db *DB) levelTarget(level int) float64 {
+	return float64(db.opts.BaseLevelBytes) * math.Pow(levelRatio, float64(level-1))
+}
+
+// pickLevel returns the level that exceeds its target the most, or -1.
+func (db *DB) pickLevel(v *version) int {
+	best, bestScore := -1, 1.0
+	for i, files := range v.levels[:numLevels-1] {
+		score := float64(len(files)) / float64(db.opts.L0Trigger)
+		if i > 0 {
+			score = float64(totalSize(files)) / db.levelTarget(i)
+		}
+		if score >= bestScore && len(files) > 0 {
+			best, bestScore = i, score
+		}
+	}
+	return best
+}
+
+// pickFile returns the file that costs the least to push down: the one with
+// the fewest bytes to rewrite in the next level per byte moved.
+func pickFile(files, next []*table) *table {
+	var best *table
+	bestCost := math.Inf(1)
+	for _, t := range files {
+		cost := float64(totalSize(overlapping(next, t.smallest, t.largest))) / float64(t.size)
+		if cost < bestCost {
+			best, bestCost = t, cost
+		}
+	}
+	return best
+}
+
+// compact merges files of one level with the files they overlap in the next.
+// L0 files overlap each other, so all of them move together. Elsewhere one
+// file is enough.
+func (db *DB) compact(v *version, level int) error {
+	upper, next := v.levels[level], v.levels[level+1]
+	if level > 0 {
+		upper = []*table{pickFile(upper, next)}
+	}
+	lo, hi := upper[0].smallest, upper[0].largest
+	for _, t := range upper {
 		if bytes.Compare(t.smallest, lo) < 0 {
 			lo = t.smallest
 		}
@@ -216,29 +261,35 @@ func (db *DB) compact(v *version) error {
 			hi = t.largest
 		}
 	}
-	inputs := slices.Clone(v.l0)
-	for _, t := range v.l1 {
-		if bytes.Compare(t.largest, lo) >= 0 && bytes.Compare(t.smallest, hi) <= 0 {
-			inputs = append(inputs, t)
+	lower := overlapping(next, lo, hi)
+
+	added := upper
+	if level == 0 || len(lower) > 0 {
+		m := &mergeIterator{}
+		for _, t := range upper {
+			m.its = append(m.its, t.iterator())
 		}
-	}
-	m := &mergeIterator{}
-	for _, t := range inputs {
-		m.its = append(m.its, t.iterator())
-	}
-	filter := &versionFilter{boundaries: db.boundaries(), dropTombstones: true}
-	m.first()
-	added, err := db.writeTables(m, filter, db.opts.TableBytes)
-	if err != nil {
-		return err
-	}
-	isInput := func(t *table) bool { return slices.Contains(inputs, t) }
-	err = db.install(func(cur *version) (l0, l1 []*table) {
-		l0 = slices.DeleteFunc(slices.Clone(cur.l0), isInput)
-		l1 = slices.DeleteFunc(slices.Clone(cur.l1), isInput)
-		l1 = append(l1, added...)
-		slices.SortFunc(l1, func(a, b *table) int { return bytes.Compare(a.smallest, b.smallest) })
-		return l0, l1
+		m.its = append(m.its, &levelIterator{files: lower})
+		filter := &versionFilter{boundaries: db.boundaries(), isOldest: func(key []byte) bool {
+			for _, files := range v.levels[level+2:] {
+				if len(overlapping(files, key, key)) > 0 {
+					return false
+				}
+			}
+			return true
+		}}
+		m.first()
+		var err error
+		if added, err = db.writeTables(m, filter, db.opts.TableBytes); err != nil {
+			return err
+		}
+	} // otherwise the file moves down as it is
+
+	isInput := func(t *table) bool { return slices.Contains(upper, t) || slices.Contains(lower, t) }
+	err := db.install(func(l *levels) {
+		l[level] = slices.DeleteFunc(slices.Clone(l[level]), isInput)
+		l[level+1] = append(slices.DeleteFunc(slices.Clone(l[level+1]), isInput), added...)
+		slices.SortFunc(l[level+1], func(a, b *table) int { return bytes.Compare(a.smallest, b.smallest) })
 	}, 0, 0, nil)
 	if err == nil {
 		db.stats.Compactions.Add(1)

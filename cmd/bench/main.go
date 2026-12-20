@@ -20,7 +20,7 @@ import (
 var (
 	dir      = flag.String("dir", "", "parent directory for the test databases (default: the system temp directory)")
 	duration = flag.Duration("duration", 5*time.Second, "length of each read measurement")
-	rounds   = flag.Int("rounds", 15, "one-second write rounds per setting")
+	rounds   = flag.Int("rounds", 15, "one-second write rounds per setting, 0 to skip the write test")
 	keys     = flag.Int("keys", 1_000_000, "keys loaded for the read test")
 )
 
@@ -82,6 +82,9 @@ func main() {
 	fmt.Println("Durable writes, 100-byte values, medians over rounds")
 	fmt.Println("writers   fsync per write   group commit   speedup   writes/fsync")
 	for _, writers := range []int{1, 8, 64, 256} {
+		if *rounds == 0 {
+			break
+		}
 		single, done1 := open(engine.Options{NoGroupCommit: true})
 		group, done2 := open(engine.Options{})
 		write := func(db *engine.DB) float64 {

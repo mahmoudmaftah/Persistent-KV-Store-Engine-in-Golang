@@ -18,8 +18,11 @@ type Options struct {
 	MemtableBytes int64
 	// L0Trigger is the number of L0 files that starts a compaction (default 4).
 	L0Trigger int
-	// TableBytes is the target size of L1 files (default 4 MiB).
+	// TableBytes is the target size of the files below L0 (default 4 MiB).
 	TableBytes uint64
+	// BaseLevelBytes is the size at which L1 starts to move into L2 (default
+	// 64 MiB). Each level below may hold 10 times more than the one above.
+	BaseLevelBytes int64
 	// NoSync acknowledges writes before they reach the disk. A process crash
 	// loses nothing; a power failure can lose recent writes.
 	NoSync bool
@@ -99,6 +102,9 @@ func Open(dir string, opts *Options) (*DB, error) {
 	if db.opts.TableBytes == 0 {
 		db.opts.TableBytes = 4 << 20
 	}
+	if db.opts.BaseLevelBytes <= 0 {
+		db.opts.BaseLevelBytes = 64 << 20
+	}
 	db.cond = sync.NewCond(&db.mu)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
@@ -143,16 +149,16 @@ func (db *DB) recover() error {
 	}
 	db.nextFile.Store(m.NextFile)
 	db.logNum, db.flushedSeq = m.LogNum, m.LastSeq
-	l0, err := db.openTables(m.L0)
-	if err != nil {
-		return err
+	var files levels
+	for i, nums := range m.Levels {
+		if files[i], err = db.openTables(nums); err != nil {
+			for _, opened := range files {
+				closeTables(opened)
+			}
+			return err
+		}
 	}
-	l1, err := db.openTables(m.L1)
-	if err != nil {
-		closeTables(l0)
-		return err
-	}
-	db.version = newVersion(l0, l1)
+	db.version = newVersion(files)
 
 	logs, err := db.cleanDir(m)
 	if err != nil {
@@ -193,9 +199,7 @@ func (db *DB) recover() error {
 		return err
 	}
 	db.mem = newMemtable()
-	err = db.install(func(v *version) ([]*table, []*table) {
-		return append(added, v.l0...), v.l1
-	}, num, seq, nil)
+	err = db.install(func(l *levels) { l[0] = append(added, l[0]...) }, num, seq, nil)
 	if err != nil {
 		db.log.close()
 		return err
@@ -209,6 +213,7 @@ func (db *DB) cleanDir(m *manifest) ([]uint64, error) {
 	if err != nil {
 		return nil, err
 	}
+	live := slices.Concat(m.Levels[:]...)
 	var logs []uint64
 	for _, f := range files {
 		path := filepath.Join(db.dir, f.Name())
@@ -229,7 +234,7 @@ func (db *DB) cleanDir(m *manifest) ([]uint64, error) {
 		switch {
 		case ext == ".wal" && n >= m.LogNum:
 			logs = append(logs, n)
-		case ext == ".wal", !slices.Contains(m.L0, n) && !slices.Contains(m.L1, n):
+		case ext == ".wal", !slices.Contains(live, n):
 			if err := os.Remove(path); err != nil {
 				return nil, err
 			}
@@ -385,7 +390,7 @@ func (db *DB) makeRoom() error {
 	if db.fatal == nil && db.mem.bytes.Load() < db.opts.MemtableBytes {
 		return nil
 	}
-	for db.fatal == nil && !db.closed && (db.imm != nil || len(db.version.l0) >= stallFactor*db.opts.L0Trigger) {
+	for db.fatal == nil && !db.closed && (db.imm != nil || len(db.version.levels[0]) >= stallFactor*db.opts.L0Trigger) {
 		db.cond.Wait()
 	}
 	if db.fatal != nil {
@@ -504,11 +509,16 @@ func (db *DB) scan(start, end []byte, seq uint64, fn func(key, value []byte) boo
 	if s.imm != nil {
 		its = append(its, s.imm.iterator())
 	}
-	for _, t := range s.version.tables() {
+	for _, t := range s.version.levels[0] {
 		if end != nil && bytes.Compare(t.smallest, end) >= 0 || bytes.Compare(t.largest, start) < 0 {
 			continue
 		}
 		its = append(its, t.iterator())
+	}
+	for _, files := range s.version.levels[1:] {
+		if len(files) > 0 {
+			its = append(its, &levelIterator{files: files})
+		}
 	}
 	m := &mergeIterator{its: its}
 	var last []byte

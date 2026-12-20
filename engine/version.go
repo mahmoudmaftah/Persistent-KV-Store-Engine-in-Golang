@@ -9,20 +9,27 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"sync/atomic"
 )
 
+const numLevels = 7
+
+// levels lists the live files. Level 0 is ordered newest first and its files
+// may overlap. Every other level is sorted by key and its files are disjoint.
+// All versions of a key in one level are newer than those in deeper levels.
+type levels [numLevels][]*table
+
 // version is an immutable view of the files that make up the tree. Readers
 // hold a reference, so compaction can replace files underneath them.
 type version struct {
-	l0   []*table // newest first, ranges may overlap
-	l1   []*table // sorted by key, ranges are disjoint
-	refs atomic.Int32
+	levels levels
+	refs   atomic.Int32
 }
 
-func newVersion(l0, l1 []*table) *version {
-	v := &version{l0: l0, l1: l1}
+func newVersion(l levels) *version {
+	v := &version{levels: l}
 	v.refs.Store(1)
 	for _, t := range v.tables() {
 		t.refs.Add(1)
@@ -31,7 +38,26 @@ func newVersion(l0, l1 []*table) *version {
 }
 
 func (v *version) tables() []*table {
-	return append(append(make([]*table, 0, len(v.l0)+len(v.l1)), v.l0...), v.l1...)
+	return slices.Concat(v.levels[:]...)
+}
+
+// findFile returns the first file of a sorted level that ends at or after key.
+func findFile(files []*table, key []byte) int {
+	return sort.Search(len(files), func(i int) bool { return bytes.Compare(files[i].largest, key) >= 0 })
+}
+
+// overlapping returns the files of a sorted level that intersect [lo, hi].
+func overlapping(files []*table, lo, hi []byte) []*table {
+	from := findFile(files, lo)
+	n := sort.Search(len(files)-from, func(i int) bool { return bytes.Compare(files[from+i].smallest, hi) > 0 })
+	return files[from : from+n]
+}
+
+func totalSize(files []*table) (n int64) {
+	for _, t := range files {
+		n += t.size
+	}
+	return n
 }
 
 func (v *version) unref() {
@@ -44,27 +70,33 @@ func (v *version) unref() {
 
 func (v *version) get(key []byte, seq uint64) (entry, bool, error) {
 	hash := bloomHash(key)
-	for _, t := range v.l0 {
+	for _, t := range v.levels[0] {
 		if e, ok, err := t.get(key, hash, seq); ok || err != nil {
 			return e, ok, err
 		}
 	}
-	i := sort.Search(len(v.l1), func(i int) bool { return bytes.Compare(v.l1[i].largest, key) >= 0 })
-	if i == len(v.l1) {
-		return entry{}, false, nil
+	for _, files := range v.levels[1:] {
+		if i := findFile(files, key); i < len(files) {
+			if e, ok, err := files[i].get(key, hash, seq); ok || err != nil {
+				return e, ok, err
+			}
+		}
 	}
-	return v.l1[i].get(key, hash, seq)
+	return entry{}, false, nil
 }
 
 // manifest names the live files. It is replaced atomically, so a crash during
 // a flush or a compaction leaves either the old set of files or the new one.
 type manifest struct {
-	NextFile uint64   `json:"next_file"`
-	LastSeq  uint64   `json:"last_seq"`
-	LogNum   uint64   `json:"log_num"` // logs below this number are obsolete
-	L0       []uint64 `json:"l0"`
-	L1       []uint64 `json:"l1"`
+	Format   int                 `json:"format"`
+	NextFile uint64              `json:"next_file"`
+	LastSeq  uint64              `json:"last_seq"`
+	LogNum   uint64              `json:"log_num"` // logs below this number are obsolete
+	Levels   [numLevels][]uint64 `json:"levels"`
 }
+
+// manifestFormat changes whenever older files can no longer be read.
+const manifestFormat = 2
 
 func tablePath(dir string, n uint64) string { return filepath.Join(dir, fmt.Sprintf("%08d.sst", n)) }
 func logPath(dir string, n uint64) string   { return filepath.Join(dir, fmt.Sprintf("%08d.wal", n)) }
@@ -86,6 +118,9 @@ func readManifest(dir string) (*manifest, error) {
 	m := new(manifest)
 	if err := json.Unmarshal(body, m); err != nil {
 		return nil, fmt.Errorf("%w: manifest: %v", ErrCorrupt, err)
+	}
+	if m.Format != manifestFormat {
+		return nil, fmt.Errorf("engine: the database has format %d, this version reads format %d", m.Format, manifestFormat)
 	}
 	return m, nil
 }

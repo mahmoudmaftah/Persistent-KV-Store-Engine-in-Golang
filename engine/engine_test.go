@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"maps"
@@ -14,7 +15,7 @@ import (
 )
 
 // tiny makes flushes and compactions happen constantly.
-var tiny = Options{MemtableBytes: 8 << 10, L0Trigger: 2, TableBytes: 8 << 10, NoSync: true}
+var tiny = Options{MemtableBytes: 8 << 10, L0Trigger: 2, TableBytes: 4 << 10, BaseLevelBytes: 4 << 10, NoSync: true}
 
 func mustOpen(t testing.TB, dir string, o Options) *DB {
 	t.Helper()
@@ -73,9 +74,84 @@ func compareModel(t *testing.T, what string, db getter, model map[string]string,
 	}
 }
 
+// checkLevels verifies what lookups rely on: below L0 the files of a level are
+// sorted and disjoint, and going down a level never leads to a newer version.
+// It returns the deepest level in use.
+func checkLevels(t *testing.T, db *DB) (deepest int) {
+	t.Helper()
+	s, err := db.acquire()
+	check(t, err)
+	defer s.version.unref()
+	oldest := map[string]uint64{} // per key, among the levels above
+	for level, files := range s.version.levels {
+		seen := map[string]uint64{}
+		var last entry
+		for i, table := range files {
+			deepest = level
+			it := table.iterator()
+			for it.first(); it.valid(); it.next() {
+				e := it.entry()
+				if level > 0 && last.key != nil && compare(last.key, last.seq, e.key, e.seq) >= 0 {
+					t.Fatalf("L%d is not sorted at %q", level, e.key)
+				}
+				last = entry{key: bytes.Clone(e.key), seq: e.seq}
+				if above, ok := oldest[string(e.key)]; ok && e.seq > above {
+					t.Fatalf("L%d holds a newer version of %q than the levels above", level, e.key)
+				}
+				if old, ok := seen[string(e.key)]; !ok || e.seq < old {
+					seen[string(e.key)] = e.seq
+				}
+			}
+			check(t, it.err())
+			if level > 0 && i > 0 && bytes.Compare(files[i-1].largest, table.smallest) >= 0 {
+				t.Fatalf("files %d and %d of L%d overlap", i-1, i, level)
+			}
+		}
+		for k, seq := range seen {
+			if old, ok := oldest[k]; !ok || seq < old {
+				oldest[k] = seq
+			}
+		}
+	}
+	return deepest
+}
+
+// TestOldVersionsAreReclaimed overwrites and deletes the same keys many times.
+// The files may hold some versions nobody needs, but these must not pile up.
+func TestOldVersionsAreReclaimed(t *testing.T) {
+	t.Parallel()
+	db := mustOpen(t, t.TempDir(), tiny)
+	defer db.Close()
+	const keys, rounds = 2000, 6
+	for range rounds {
+		for _, i := range rand.Perm(keys) {
+			check(t, db.Put(fmt.Appendf(nil, "k%05d", i), make([]byte, 50)))
+		}
+	}
+	if deepest := checkLevels(t, db); deepest < 2 {
+		t.Fatalf("only %d levels in use", deepest+1)
+	}
+	s, err := db.acquire()
+	check(t, err)
+	size := totalSize(s.version.tables())
+	s.version.unref()
+	if live := int64(keys * 60); size > 5*live/2 {
+		t.Fatalf("%d bytes on disk for %d bytes of live data", size, live)
+	}
+	for i := range keys {
+		check(t, db.Delete(fmt.Appendf(nil, "k%05d", i)))
+	}
+	check(t, db.Scan(nil, nil, func(k, _ []byte) bool {
+		t.Fatalf("deleted key %q is visible", k)
+		return false
+	}))
+	checkLevels(t, db)
+}
+
 // TestAgainstModel runs random operations next to a plain map, with snapshots
 // held across flushes, compactions and reopens of the database.
 func TestAgainstModel(t *testing.T) {
+	t.Parallel()
 	const keys = 400
 	dir := t.TempDir()
 	db := mustOpen(t, dir, tiny)
@@ -86,6 +162,7 @@ func TestAgainstModel(t *testing.T) {
 	}
 	var snaps []held
 	var flushes, compactions int64
+	deepest := 0
 	for step := range 60000 {
 		b := new(Batch)
 		for range 1 + rand.IntN(3) {
@@ -111,6 +188,7 @@ func TestAgainstModel(t *testing.T) {
 		}
 		if step%3000 == 0 {
 			compareModel(t, "latest", db, model, keys)
+			deepest = max(deepest, checkLevels(t, db))
 		}
 		if step%9000 == 8999 {
 			for _, s := range snaps {
@@ -125,14 +203,15 @@ func TestAgainstModel(t *testing.T) {
 		}
 	}
 	check(t, db.Close())
-	if flushes < 20 || compactions < 10 {
-		t.Fatalf("too little background work to be a useful test: %d flushes, %d compactions", flushes, compactions)
+	if flushes < 20 || compactions < 10 || deepest < 2 {
+		t.Fatalf("too little background work to be a useful test: %d flushes, %d compactions, deepest level %d", flushes, compactions, deepest)
 	}
 }
 
 // TestTornLog cuts the log at every byte offset. Recovery must return exactly
 // the batches whose frames are complete, never part of one.
 func TestTornLog(t *testing.T) {
+	t.Parallel()
 	src := t.TempDir()
 	db := mustOpen(t, src, Options{})
 	const batches = 12
@@ -181,6 +260,7 @@ func TestTornLog(t *testing.T) {
 // TestDamageIsDetected flips single bits in a table: a read may fail, but it
 // must never return a wrong value.
 func TestDamageIsDetected(t *testing.T) {
+	t.Parallel()
 	src := t.TempDir()
 	db := mustOpen(t, src, Options{})
 	for i := range 300 {
@@ -229,6 +309,7 @@ func TestDamageIsDetected(t *testing.T) {
 // TestTransfers moves money between accounts from many goroutines while others
 // check that every consistent view holds the same total.
 func TestTransfers(t *testing.T) {
+	t.Parallel()
 	const accounts, workers, transfers = 40, 8, 1500
 	dir := t.TempDir()
 	db := mustOpen(t, dir, tiny)
@@ -333,6 +414,7 @@ func TestConflicts(t *testing.T) {
 // TestCloseDuringWrites closes the database under load, including while
 // writers are stalled on compaction. Every acknowledged write must survive.
 func TestCloseDuringWrites(t *testing.T) {
+	t.Parallel()
 	for range 15 {
 		dir := t.TempDir()
 		db := mustOpen(t, dir, tiny)

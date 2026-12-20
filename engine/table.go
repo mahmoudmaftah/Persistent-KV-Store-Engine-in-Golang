@@ -53,7 +53,7 @@ func (w *tableWriter) add(e entry) error {
 	w.block = append(w.block, byte(e.kind))
 	w.block = append(w.block, e.key...)
 	w.block = append(w.block, e.value...)
-	w.last = entry{key: append([]byte(nil), e.key...), seq: e.seq}
+	w.last = entry{key: append(w.last.key[:0], e.key...), seq: e.seq}
 	w.count++
 	if len(w.block) >= blockSize {
 		return w.finishBlock()
@@ -69,7 +69,7 @@ func (w *tableWriter) finishBlock() error {
 	if err := w.writeSection(w.block); err != nil {
 		return err
 	}
-	w.index = append(w.index, blockHandle{w.last.key, w.last.seq, off, length})
+	w.index = append(w.index, blockHandle{bytes.Clone(w.last.key), w.last.seq, off, length})
 	w.block = w.block[:0]
 	return nil
 }
