@@ -20,50 +20,88 @@ tx.Put([]byte("alice"), update(balance))
 err = tx.Commit() // engine.ErrConflict if alice changed in the meantime
 ```
 
+The design and the experiments are described in a [short report](report/report.pdf).
+
 ## How it works
 
 ```
-write ──> log (one sync per group) ──> memtable ──flush──> L0 files ──compaction──> L1 files
-read  ──> memtable ──> L0, newest first ──> L1 (at most one file)
+write ──> log (one sync per group) ──> memtable ──flush──> L0 ──compaction──> L1 ──> ... ──> L6
+read  ──> memtable ──> L0, newest first ──> at most one file in each deeper level
 ```
 
 | Part | Design |
 |---|---|
-| Commit | A single committer takes every waiting write, appends them to the log together and syncs once. Writes that arrive during the sync form the next group. |
+| Commit | The first waiting writer becomes the leader: it appends everyone's writes to the log, syncs once, then hands over. It waits for writers that were active a moment ago, for at most a tenth of a sync. |
+| Log | Files are filled in advance and reused, so a commit overwrites existing bytes and the file system has no new file size to record. Checksums include the log's number, so old records are never mistaken for new ones. |
 | Versions | Every write gets a sequence number, and older versions stay until no snapshot can see them. |
 | Memtable | Skip list with one writer and lock-free readers. |
-| Files | Sorted 4 KiB blocks, an index held in memory and a Bloom filter, so a lookup usually reads one block, or none if the key is absent. |
-| Compaction | Merges all L0 files with the L1 files they overlap, dropping versions and deletion markers nobody needs. Writers wait if it falls behind. |
-| Recovery | The manifest is replaced atomically, then the log is replayed up to the first incomplete frame. |
+| Files | Sorted 4 KiB blocks, an index held in memory and a Bloom filter, so a lookup usually reads one block, or none if the key is absent. Small levels get more filter bits per key, after [Monkey](https://doi.org/10.1145/3035918.3064054). |
+| Compaction | Each level holds up to 10 times more than the one above. A level that is too large pushes down the file that overlaps the least data below. Versions and deletion markers nobody needs are dropped. Writers wait if it falls behind. |
+| Recovery | The manifest is replaced atomically, then the log is replayed up to the first incomplete record. A missing sequence number anywhere else is reported as corruption. |
 
 ## Results
 
-Durable writes of 100-byte values. Each figure is the median of 15 one-second rounds, and the two settings take turns because the speed of the disk drifts.
+### YCSB
+
+[YCSB](https://github.com/brianfrankcooper/YCSB) workloads with 1,000,000 rows of 1 KB and 64 clients, every write durable. Operations per second:
+
+| Workload | This engine | [Pebble](https://github.com/cockroachdb/pebble) | [Badger](https://github.com/dgraph-io/badger) | [bbolt](https://github.com/etcd-io/bbolt) |
+|---|---:|---:|---:|---:|
+| A: 50% reads, 50% updates | **27,512** | 14,304 | 592 | 7,035 |
+| B: 95% reads, 5% updates | **214,589** | 169,790 | 5,605 | 69,776 |
+| C: reads only | **912,747** | 701,126 | 370,434 | 661,430 |
+| D: reads of recent rows, 5% inserts | **208,712** | 185,590 | 4,008 | 63,780 |
+| E: scans of up to 100 rows, 5% inserts | 38,892 | 42,293 | 4,682 | **47,958** |
+| F: 50% reads, 50% read-modify-write | **26,029** | 16,173 | 598 | 6,930 |
+
+Without syncing, and with 16 clients, this engine leads in A, B, C and F, and Pebble leads in D (by 2%) and E (by 23%).
+
+### Durable writes
+
+100-byte values, random keys, writes per second:
+
+| Writers | This engine | Pebble | Badger | bbolt |
+|---:|---:|---:|---:|---:|
+| 1 | **1,850** | 752 | 1,325 | 872 |
+| 8 | **13,093** | 3,159 | 1,612 | 603 |
+| 64 | **26,125** | 7,645 | 502 | 3,376 |
+| 256 | **86,203** | 45,278 | 485 | 11,249 |
+
+What sharing syncs brings, in a separate run:
 
 | Writers | One sync per write | Group commit | Speedup | Writes per sync |
 |---:|---:|---:|---:|---:|
-| 1 | 872/s | 853/s | 1.0× | 1 |
-| 8 | 843/s | 3,272/s | 3.9× | 4 |
-| 64 | 826/s | 24,790/s | 29.5× | 32 |
-| 256 | 817/s | 88,539/s | 106× | 135 |
+| 1 | 518/s | 515/s | 1.0× | 1 |
+| 8 | 451/s | 3,431/s | 7.6× | 8 |
+| 64 | 437/s | 25,550/s | 57× | 64 |
+| 256 | 437/s | 85,977/s | 195× | 251 |
 
-Point reads over 1,000,000 keys, with the files in the operating system's cache:
+### Loading and lookups
 
-| Readers | Key | Reads/s | p99 | Blocks read per lookup |
-|---:|---|---:|---:|---:|
-| 1 | present | 256,719 | 9.7 µs | 1.03 |
-| 1 | absent | 1,229,049 | 2.4 µs | 0.008 |
-| 8 | present | 1,098,050 | 28 µs | 0.98 |
-| 8 | absent | 4,633,673 | 4.7 µs | 0.008 |
+| | This engine | Pebble | Badger | bbolt |
+|---|---:|---:|---:|---:|
+| Load 1M keys in random order, keys/s | 589,465 | **729,704** | 350,893 | 124,133 |
+| Load 10M keys, keys/s | 163,148 | 146,097 | **387,273** | 69,966 |
+| Bytes written per byte loaded, 10M keys | 10.6 | 8.8 | **6.2** | 31.0 |
+| Lookups/s, key present, 1 reader | 209,725 | 240,050 | 174,762 | **506,406** |
+| Lookups/s, key present, 8 readers | 1,129,999 | **1,237,048** | 442,448 | 928,461 |
+| Lookups/s, key absent, 8 readers | **3,637,432** | 1,137,382 | 577,461 | 893,194 |
 
-Measured on an Intel Core i7-13700HX with Go 1.22 on Linux (WSL 2, so syncs go through a virtual disk). Reproduce with `go run ./cmd/bench`.
+### How to read these numbers
+
+- Measured on one laptop: Intel Core i7-13700HX, Go 1.22, Linux under WSL 2, where syncs go through a virtual disk. The cost of a sync decides most of the write results, so they can differ on other disks.
+- The speed of the disk drifts, so the engines take turns in short rounds, and each figure is the median over the rounds.
+- Compression is off everywhere. Pebble gets the same filter size (10 bits per key), and Pebble and Badger get a block cache as large as the data or larger. Everything else is left at its default.
+- The data fits in memory. The other engines are built for far larger databases and offer many more features.
+
+Reproduce with `go run ./cmd/bench` and, in the `compare` directory, `go run .`.
 
 ## Testing
 
 `go test ./...` runs, among others:
 
 - **Crashes:** a process is killed at random moments while it writes, flushes and compacts. Every acknowledged batch must be there afterwards, complete. A run with 500 kills lost nothing (`KV_CRASHES=500 go test -run TestCrashRecovery -timeout 20m ./engine`).
-- **Torn logs:** the log is cut at every possible byte, and recovery must return exactly the complete batches.
+- **Torn logs:** the log is cut at every possible byte, and recovery must return exactly the complete batches. Records left over in a reused log must be ignored, and a lost log must be detected.
 - **Damaged files:** random bits are flipped in a data file, and a read must fail rather than return a wrong value.
 - **Comparison with a map:** random operations, with snapshots held across flushes and compactions, and reopening in between.
 - **Transfers:** parallel transactions move money between accounts while readers check that the total never changes.
@@ -83,7 +121,8 @@ The server has no authentication, so keep it on a trusted network.
 
 ## Limits
 
-- Two levels only. With far more data than memory, compaction would rewrite a lot; more levels would fix that.
+- Deleted data in the deepest level stays on disk until compaction reaches it.
+- Compaction and flushing use one thread each.
 - There is no block cache beyond the operating system's, and no compression.
 - Snapshot isolation allows write skew between transactions that write different keys.
 - Only one process may open a directory at a time, and this is not enforced.

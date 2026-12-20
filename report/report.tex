@@ -1,0 +1,212 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern,microtype,amsmath,booktabs,graphicx,xcolor}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{pgfplots}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage[hidelinks]{hyperref}
+\pgfplotsset{compat=1.16}
+\definecolor{cours}{HTML}{C0392B}
+\definecolor{cpeb}{HTML}{2C5F8A}
+\definecolor{cbad}{HTML}{3B8C6E}
+\definecolor{cbolt}{HTML}{B07D2B}
+\setlength{\parskip}{3pt}
+\title{A Log-Structured Key-Value Engine in Go\\\large Group commit, snapshots, transactions and crash recovery}
+\author{Mahmoud Maftah}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent This report describes an embedded key-value engine built on a log-structured merge tree~\cite{lsm}, written in Go with the standard library only. A write is acknowledged once it is on disk, and concurrent writers share one disk sync. With 64 writers this raises durable throughput from 437 to 25,550 writes per second. Readers work on consistent snapshots and never block writers, and optimistic transactions provide snapshot isolation. In a test that killed the process 500 times at random moments, no acknowledged write was lost. On the YCSB benchmark with durable writes, the engine is 1.2 to 2.1 times as fast as Pebble, the engine of CockroachDB, in five of the six workloads, and 11\% slower in the sixth, which scans.
+\end{abstract}
+
+\section{Design}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[font=\small,node distance=8mm and 11mm,>={Stealth[length=2mm]},
+ b/.style={draw,rounded corners=1.5pt,minimum height=8mm,inner xsep=6pt,align=center}]
+\node[b] (w) {Writers};
+\node[b,right=of w] (c) {Leader};
+\node[b,right=of c] (m) {Memtable\\(skip list)};
+\node[b,right=12mm of m] (l0) {L0 files\\(may overlap)};
+\node[b,right=18mm of l0] (l1) {L1 to L6\\(sorted)};
+\node[b,below=of c] (log) {Log on disk};
+\draw[->] (w) -- (c);
+\draw[->] (c) -- node[right,font=\footnotesize]{1. one write, one sync} (log);
+\draw[->] (c) -- node[above,font=\footnotesize]{2.} (m);
+\draw[->] (m) -- node[above,font=\footnotesize]{flush} (l0);
+\draw[->] (l0) -- node[above,font=\footnotesize]{compaction} (l1);
+\end{tikzpicture}
+\caption{The write path. A reader looks in the memtable, then in L0 from the newest file to the oldest, then in at most one file of each deeper level.}
+\end{figure}
+
+\paragraph{Group commit.} Making a write durable needs a disk sync, which takes one to three milliseconds here, almost whatever the amount of data. The first waiting writer becomes the leader: it appends every waiting write to the log, syncs once, wakes the others and hands over to the next leader. Two details matter.
+
+First, the writers released by one sync are often about to write again. Starting the next sync at once leaves them out, and the writers split into two halves that take turns. The leader therefore waits until as many writes are pending as before, for at most a tenth of the duration of a sync. A lone writer never waits. With 64 writers, this raised the writes per sync from 32 to 64.
+
+Second, an earlier version handed every write to a dedicated goroutine. When clients outnumber processor threads, that goroutine and the writers wait for a processor behind busy readers. Committing in the writer's own goroutine raised YCSB~B without syncs from 204,000 to 326,000 operations per second in a short test.
+
+\paragraph{Reused logs.} Appending to a file changes its size, which the file system must make durable as well. Log files are therefore filled with zeros in advance and reused once obsolete, so a commit only overwrites existing bytes. On this machine, that cuts the median sync of 2~KiB from 2.5 to 1.0~ms. A reused file still holds valid records from its past. The checksum of a record covers the number of its log, so recovery never takes an old record for a new one.
+
+\paragraph{Versions and snapshots.} Every write gets a sequence number, and the memtable and the files keep several versions of a key. A snapshot is a sequence number: its readers ignore anything newer. Compaction keeps the versions that a live snapshot can still see and drops the others.
+
+\paragraph{Transactions.} A transaction reads from a snapshot and buffers its writes. At commit, the committer checks whether any key it writes has changed since the snapshot, and rejects it if so. The first to commit wins, without locks. This is snapshot isolation, so two transactions that read each other's keys but write different ones can both commit (write skew).
+
+\paragraph{Files.} A file holds sorted 4~KiB blocks, an index with the last key of each block and a Bloom filter. The index and the filter stay in memory. Each block, the index and the filter have their own checksum. 
+
+\paragraph{Levels.} When four files have accumulated in L0, compaction merges them with the L1 files they overlap. Each deeper level may hold ten times more than the one above. A level that is too large pushes down one file at a time, the one that overlaps the least data in the next level. The first version had two levels only, and wrote 34.3 bytes per byte when loading ten million keys, against 10.6 now.
+
+\paragraph{Filter memory.} A lookup of an absent key asks one filter per level, so their false-positive rates add up. The deepest level holds about 90\% of the keys. The files above it get 15 or 20 bits per key instead of 10, which costs little memory and makes their share of the errors negligible, as proposed by Monkey~\cite{monkey}. With ten million keys and 8 readers, this lowered the blocks read per absent key from 0.037 to 0.008.
+
+\paragraph{Recovery.} The log is a sequence of frames, each with a checksum and holding one whole batch. The list of live files, the manifest, is replaced atomically by a rename. On opening, the engine reads the manifest and replays the log up to the first incomplete frame. Sequence numbers must follow each other, so a damaged log in the middle is detected rather than skipped. A batch is therefore entirely present or entirely absent. After a failed write or sync, the engine stops accepting writes, because what reached the disk is unknown.
+
+\section{Correctness}
+
+\begin{itemize}\setlength{\itemsep}{1pt}
+\item \textbf{Crashes.} A process is killed at random moments while it writes, flushes and compacts. Every acknowledged batch must be complete afterwards. In 500 kills, 14,919 batches were recovered, with none lost or torn.
+\item \textbf{Torn logs.} The log is cut at every possible byte, and recovery must return exactly the complete batches.
+\item \textbf{Damaged files.} Of 300 random bit flips in a data file, all were detected.
+\item \textbf{Model.} Random operations are compared with an in-memory map, with snapshots held across flushes and compactions.
+\item \textbf{Transactions.} Parallel transfers between accounts must never change the total that readers see.
+\item \textbf{Concurrency.} The tests pass under Go's race detector.
+\end{itemize}
+
+Killing a process does not empty the operating system's cache, so these tests do not simulate a power failure. The torn-log test covers part of that case.
+
+\section{Experiments}
+
+All measurements use an Intel Core i7-13700HX with Go~1.22 on Linux under WSL~2, where a sync goes through a virtual disk. Keys have 15 bytes and values 100. The speed of the disk drifts, so the settings being compared take turns in one-second rounds, and each figure is the median over the rounds.
+
+\subsection{Group commit}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{@{}rrrrr@{}}
+\toprule
+Writers & One sync per write & Group commit & Speedup & Writes per sync\\
+\midrule
+1 & 518/s & 515/s & 1.0$\times$ & 1\\
+8 & 451/s & 3,431/s & 7.6$\times$ & 8\\
+64 & 437/s & 25,550/s & 57$\times$ & 64\\
+256 & 437/s & 85,977/s & 195$\times$ & 251\\
+\bottomrule
+\end{tabular}
+\caption{Durable writes with and without group commit, 15 rounds.}
+\label{tab:group}
+\end{table}
+
+Without group commit, throughput is fixed by the sync, whatever the number of writers (Table~\ref{tab:group}). With it, each sync carries almost all of the writers.
+
+\subsection{Comparison with other engines}
+
+The engine is compared with Pebble~\cite{pebble} and Badger~\cite{badger}, two log-structured engines, and bbolt~\cite{bbolt}, a B+ tree. All are embedded and written in Go. Compression is off everywhere. Pebble gets Bloom filters of 10 bits per key, and Pebble and Badger get a block cache at least as large as the data. The other settings are the defaults.
+
+\paragraph{YCSB.} The workloads of YCSB~\cite{ycsb} are the usual benchmark for key-value stores. They run here with 1,000,000 rows of 1~KB, 64 clients and durable writes, using the generators of go-ycsb with the official settings: Zipfian keys, and scans of up to 100 rows. Each figure is the median of 7 rounds of 2 seconds.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[ybar,ymode=log,log origin=infty,width=0.98\linewidth,height=6cm,bar width=6.5pt,enlarge x limits=0.1,
+ symbolic x coords={A,B,C,D,E,F},xtick=data,xlabel={YCSB workload},ylabel={Operations per second},ymin=300,ymax=3000000,
+ ymajorgrids,grid style={gray!18},legend style={at={(0.5,1.03)},anchor=south,legend columns=4,draw=none,font=\small},legend image code/.code={\draw[#1,draw=none] (0cm,-0.08cm) rectangle (0.25cm,0.12cm);}]
+\addplot[fill=cours,draw=none] coordinates {(A,27512) (B,214589) (C,912747) (D,208712) (E,38892) (F,26029)};
+\addplot[fill=cpeb,draw=none] coordinates {(A,14304) (B,169790) (C,701126) (D,185590) (E,42293) (F,16173)};
+\addplot[fill=cbad,draw=none] coordinates {(A,592) (B,5605) (C,370434) (D,4008) (E,4682) (F,598)};
+\addplot[fill=cbolt,draw=none] coordinates {(A,7035) (B,69776) (C,661430) (D,63780) (E,47958) (F,6930)};
+\legend{This engine,Pebble,Badger,bbolt}
+\end{axis}
+\end{tikzpicture}
+\caption{YCSB with durable writes (logarithmic scale).}
+\label{fig:ycsb}
+\end{figure}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{@{}llrrrr@{}}
+\toprule
+& Workload & This engine & Pebble & Badger & bbolt\\
+\midrule
+A & 50\% reads, 50\% updates & \textbf{27,512} & 14,304 & 592 & 7,035\\
+B & 95\% reads, 5\% updates & \textbf{214,589} & 169,790 & 5,605 & 69,776\\
+C & reads only & \textbf{912,747} & 701,126 & 370,434 & 661,430\\
+D & 95\% recent reads, 5\% inserts & \textbf{208,712} & 185,590 & 4,008 & 63,780\\
+E & 95\% scans, 5\% inserts & 38,892 & 42,293 & 4,682 & \textbf{47,958}\\
+F & 50\% reads, 50\% read-modify-write & \textbf{26,029} & 16,173 & 598 & 6,930\\
+\bottomrule
+\end{tabular}
+\caption{YCSB with durable writes, operations per second.}
+\label{tab:ycsb}
+\end{table}
+
+The engine leads in every workload except E (Figure~\ref{fig:ycsb} and Table~\ref{tab:ycsb}). Its advantage over Pebble is largest where writes are frequent: 2.1 times in A and 1.6 times in F, compared round by round. In scans, a B+ tree that reads neighboring leaves from memory is fastest. Without syncs and with 16 clients, the engine leads in A, B, C and F, while Pebble is 2\% faster in D and 23\% faster in E.
+
+\paragraph{Durable writes.} Table~\ref{tab:writes} isolates the commit path. The lead with a single writer, where nothing can be grouped, must come from the log. Pebble reuses log files too, but only once it has retired some.
+
+\begin{table}[h]
+\centering
+\begin{tabular}{@{}rrrrr@{}}
+\toprule
+Writers & This engine & Pebble & Badger & bbolt\\
+\midrule
+1 & \textbf{1,850} & 752 & 1,325 & 872\\
+8 & \textbf{13,093} & 3,159 & 1,612 & 603\\
+64 & \textbf{26,125} & 7,645 & 502 & 3,376\\
+256 & \textbf{86,203} & 45,278 & 485 & 11,249\\
+\bottomrule
+\end{tabular}
+\caption{Durable writes per second, 100-byte values, 15 rounds.}
+\label{tab:writes}
+\end{table}
+
+\paragraph{Loading and lookups.} Table~\ref{tab:rest} shows where the engine is not the best. Badger writes the least when loading, and a single reader finds existing keys fastest in bbolt, which maps its file into memory. Absent keys are this engine's strength, because the filters answer almost all of them without reading a block.
+
+\begin{table}[h]
+\centering
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+& This engine & Pebble & Badger & bbolt\\
+\midrule
+Load 1M keys in random order (keys/s) & 589,465 & \textbf{729,704} & 350,893 & 124,133\\
+Load 10M keys in random order (keys/s) & 163,148 & 146,097 & \textbf{387,273} & 69,966\\
+Bytes written per byte, 10M keys & 10.6 & 8.8 & \textbf{6.2} & 31.0\\
+Lookups/s, present, 1 reader & 209,725 & 240,050 & 174,762 & \textbf{506,406}\\
+Lookups/s, present, 8 readers & 1,129,999 & \textbf{1,237,048} & 442,448 & 928,461\\
+Lookups/s, absent, 1 reader & \textbf{947,801} & 254,196 & 339,829 & 583,815\\
+Lookups/s, absent, 8 readers & \textbf{3,637,432} & 1,137,382 & 577,461 & 893,194\\
+\bottomrule
+\end{tabular}
+\caption{Loading without syncs, and lookups over 1M keys of 100-byte values.}
+\label{tab:rest}
+\end{table}
+
+\paragraph{Scope.} These results come from one laptop and one virtual disk, whose sync cost decides most of the write figures. The data fits in memory. The other engines target far larger databases and offer many more features, so the results do not show that this engine could replace them.
+
+\section{Limits}
+
+\begin{itemize}\setlength{\itemsep}{0pt}
+\item Deleted data in the deepest level stays on disk until compaction reaches it.
+\item Compaction and flushing use one thread each.
+\item There is no block cache beyond the operating system's, and no compression.
+\item Snapshot isolation allows write skew.
+\item The engine runs on one machine: if its disk is lost, so is the data.
+\end{itemize}
+
+\section{Reproducing the results}
+
+The code is at \url{https://github.com/mahmoudmaftah/Persistent-KV-Store-Engine-in-Golang}. \texttt{go test ./...} runs the tests, \texttt{go run ./cmd/bench} produces Table~\ref{tab:group}, and \texttt{go run .} in the \texttt{compare} directory the comparison.
+
+The project began in 2023 as a simpler engine, which is still in the git history. The current engine was written in December 2026 with the help of an AI coding assistant (Claude).
+
+\begin{thebibliography}{9}\setlength{\itemsep}{0pt}
+\bibitem{lsm} P.~O'Neil, E.~Cheng, D.~Gawlick and E.~O'Neil. The log-structured merge-tree (LSM-tree). \emph{Acta Informatica}, 1996.
+\bibitem{monkey} N.~Dayan, M.~Athanassoulis and S.~Idreos. Monkey: Optimal navigable key-value store. \emph{SIGMOD}, 2017.
+\bibitem{ycsb} B.~Cooper, A.~Silberstein, E.~Tam, R.~Ramakrishnan and R.~Sears. Benchmarking cloud serving systems with YCSB. \emph{SoCC}, 2010.
+\bibitem{pebble} Pebble, version 1.1.5. \url{https://github.com/cockroachdb/pebble}.
+\bibitem{badger} Badger, version 4.5.0. \url{https://github.com/dgraph-io/badger}.
+\bibitem{bbolt} bbolt, version 1.3.11. \url{https://github.com/etcd-io/bbolt}.
+\end{thebibliography}
+\end{document}
