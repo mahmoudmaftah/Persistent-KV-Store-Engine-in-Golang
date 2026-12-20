@@ -60,6 +60,16 @@ func totalSize(files []*table) (n int64) {
 	return n
 }
 
+// levelsBelow counts the non-empty levels deeper than the given one.
+func (v *version) levelsBelow(level int) (n int) {
+	for _, files := range v.levels[level+1:] {
+		if len(files) > 0 {
+			n++
+		}
+	}
+	return n
+}
+
 func (v *version) unref() {
 	if v.refs.Add(-1) == 0 {
 		for _, t := range v.tables() {

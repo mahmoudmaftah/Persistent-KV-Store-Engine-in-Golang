@@ -189,7 +189,7 @@ func (db *DB) recover() error {
 	var added []*table
 	it := db.mem.iterator()
 	if it.first(); it.valid() {
-		if added, err = db.writeTables(it, &versionFilter{boundaries: []uint64{seq}}, 0); err != nil {
+		if added, err = db.writeTables(it, &versionFilter{boundaries: []uint64{seq}}, 0, bloomBits(db.version.levelsBelow(0))); err != nil {
 			return err
 		}
 	}

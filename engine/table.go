@@ -26,6 +26,7 @@ type blockHandle struct {
 
 type tableWriter struct {
 	file   *os.File
+	bits   int // Bloom filter bits per key
 	off    uint64
 	block  []byte
 	index  []blockHandle
@@ -35,12 +36,12 @@ type tableWriter struct {
 	out    []byte
 }
 
-func newTableWriter(path string) (*tableWriter, error) {
+func newTableWriter(path string, bits int) (*tableWriter, error) {
 	f, err := os.Create(path)
 	if err != nil {
 		return nil, err
 	}
-	return &tableWriter{file: f}, nil
+	return &tableWriter{file: f, bits: bits}, nil
 }
 
 func (w *tableWriter) add(e entry) error {
@@ -96,7 +97,7 @@ func (w *tableWriter) finish() error {
 		idx = binary.AppendUvarint(idx, h.off)
 		idx = binary.AppendUvarint(idx, h.length)
 	}
-	filter := buildBloom(w.hashes)
+	filter := buildBloom(w.hashes, w.bits)
 	var footer []byte
 	for _, section := range [][]byte{idx, filter} {
 		footer = binary.LittleEndian.AppendUint64(footer, w.off)

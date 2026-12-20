@@ -461,19 +461,24 @@ func TestBloomFalsePositives(t *testing.T) {
 	for i := range 10000 {
 		hashes = append(hashes, bloomHash([]byte(fmt.Sprintf("in%d", i))))
 	}
-	f := buildBloom(hashes)
-	for _, h := range hashes {
-		if !bloomMayContain(f, h) {
-			t.Fatal("false negative")
+	for _, c := range []struct {
+		bits int
+		rate float64
+	}{{10, 0.015}, {15, 0.002}, {20, 0.0003}} {
+		f := buildBloom(hashes, c.bits)
+		for _, h := range hashes {
+			if !bloomMayContain(f, h) {
+				t.Fatal("false negative")
+			}
 		}
-	}
-	fp := 0
-	for i := range 100000 {
-		if bloomMayContain(f, bloomHash([]byte(fmt.Sprintf("out%d", i)))) {
-			fp++
+		fp := 0
+		for i := range 100000 {
+			if bloomMayContain(f, bloomHash([]byte(fmt.Sprintf("out%d", i)))) {
+				fp++
+			}
 		}
-	}
-	if rate := float64(fp) / 100000; rate > 0.015 {
-		t.Fatalf("false-positive rate %.3f", rate)
+		if rate := float64(fp) / 100000; rate > c.rate {
+			t.Fatalf("%d bits per key: false-positive rate %.4f", c.bits, rate)
+		}
 	}
 }

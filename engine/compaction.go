@@ -73,7 +73,7 @@ func (db *DB) install(edit func(*levels), logNum, lastSeq uint64, onSwap func())
 
 // writeTables writes the versions kept by the filter, starting a new file when
 // one reaches maxBytes (0 means a single file). A key never spans two files.
-func (db *DB) writeTables(it iterator, filter *versionFilter, maxBytes uint64) (out []*table, err error) {
+func (db *DB) writeTables(it iterator, filter *versionFilter, maxBytes uint64, bits int) (out []*table, err error) {
 	var w *tableWriter
 	var num uint64
 	defer func() {
@@ -108,7 +108,7 @@ func (db *DB) writeTables(it iterator, filter *versionFilter, maxBytes uint64) (
 		}
 		if w == nil {
 			num = db.newFileNum()
-			if w, err = newTableWriter(tablePath(db.dir, num)); err != nil {
+			if w, err = newTableWriter(tablePath(db.dir, num), bits); err != nil {
 				return out, err
 			}
 		}
@@ -155,7 +155,10 @@ func (db *DB) flush(imm *memtable, logNum uint64) error {
 		lastSeq = max(lastSeq, it.entry().seq)
 	}
 	it.first()
-	added, err := db.writeTables(it, &versionFilter{boundaries: bounds}, 0)
+	db.mu.RLock()
+	bits := bloomBits(db.version.levelsBelow(0))
+	db.mu.RUnlock()
+	added, err := db.writeTables(it, &versionFilter{boundaries: bounds}, 0, bits)
 	if err != nil {
 		return err
 	}
@@ -280,7 +283,7 @@ func (db *DB) compact(v *version, level int) error {
 		}}
 		m.first()
 		var err error
-		if added, err = db.writeTables(m, filter, db.opts.TableBytes); err != nil {
+		if added, err = db.writeTables(m, filter, db.opts.TableBytes, bloomBits(v.levelsBelow(level+1))); err != nil {
 			return err
 		}
 	} // otherwise the file moves down as it is
