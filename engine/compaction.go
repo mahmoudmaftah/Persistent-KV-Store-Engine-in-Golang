@@ -2,14 +2,10 @@ package engine
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"math"
 	"os"
-	"path/filepath"
 	"slices"
-	"strconv"
-	"strings"
 )
 
 const levelRatio = 10 // size of a level relative to the one above
@@ -170,18 +166,21 @@ func (db *DB) flush(imm *memtable, logNum uint64) error {
 	return db.removeOldLogs(logNum)
 }
 
+// removeOldLogs deletes the logs below a number, except one kept for reuse.
 func (db *DB) removeOldLogs(below uint64) error {
-	files, err := os.ReadDir(db.dir)
-	if err != nil {
-		return err
-	}
-	for _, f := range files {
-		name, isLog := strings.CutSuffix(f.Name(), ".wal")
-		n, err := strconv.ParseUint(name, 10, 64)
-		if !isLog || err != nil || n >= below {
-			continue
+	db.mu.Lock()
+	var obsolete []uint64
+	for len(db.oldLogs) > 0 && db.oldLogs[0] < below {
+		if db.spareLog == 0 && !db.opts.NoSync {
+			db.spareLog = db.oldLogs[0]
+		} else {
+			obsolete = append(obsolete, db.oldLogs[0])
 		}
-		if err := os.Remove(filepath.Join(db.dir, f.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+		db.oldLogs = db.oldLogs[1:]
+	}
+	db.mu.Unlock()
+	for _, n := range obsolete {
+		if err := os.Remove(logPath(db.dir, n)); err != nil {
 			return err
 		}
 	}

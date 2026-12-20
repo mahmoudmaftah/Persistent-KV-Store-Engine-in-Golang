@@ -48,7 +48,14 @@ type writeRequest struct {
 	batch   *Batch
 	txn     bool   // fail if a written key changed after snapSeq
 	snapSeq uint64 // snapshot the transaction read from
-	done    chan error
+	done    chan outcome
+}
+
+// outcome ends a wait in submit: the write is finished, or its goroutine must
+// take over as the leader.
+type outcome struct {
+	err  error
+	lead bool
 }
 
 // DB is safe for concurrent use.
@@ -62,7 +69,9 @@ type DB struct {
 	mu        sync.RWMutex
 	cond      *sync.Cond
 	mem, imm  *memtable
-	immLogNum uint64 // once imm is flushed, logs below this are obsolete
+	immLogNum uint64   // once imm is flushed, logs below this are obsolete
+	oldLogs   []uint64 // full logs, oldest first
+	spareLog  uint64   // an obsolete log to reuse, or 0
 	version   *version
 	snapshots map[*Snapshot]struct{}
 	fatal     error
@@ -75,16 +84,21 @@ type DB struct {
 	logNum     uint64
 	flushedSeq uint64
 
-	inflight atomic.Int64 // writers inside submit
+	// queueMu guards the writes waiting to be committed. At most one writer is
+	// the leader, which commits for all the others.
+	queueMu sync.Mutex
+	queue   []*writeRequest
+	leading bool
+	closing bool
+	idle    *sync.Cond    // signaled when there is no leader
+	awaited int           // if positive, the leader waits for this many writes
+	arrived chan struct{} // tells the leader that they are there
 
-	// Owned by the committer.
+	// Owned by the leader.
 	log      *wal
 	lastSync time.Duration
 	expected int // writers active at the end of the last sync
 
-	writes    chan *writeRequest
-	closing   chan struct{}
-	committer sync.WaitGroup
 	workers   sync.WaitGroup
 }
 
@@ -93,8 +107,7 @@ type DB struct {
 func Open(dir string, opts *Options) (*DB, error) {
 	db := &DB{
 		dir:       dir,
-		writes:    make(chan *writeRequest),
-		closing:   make(chan struct{}),
+		arrived:   make(chan struct{}, 1),
 		snapshots: map[*Snapshot]struct{}{},
 	}
 	if opts != nil {
@@ -113,6 +126,7 @@ func Open(dir string, opts *Options) (*DB, error) {
 		db.opts.BaseLevelBytes = 64 << 20
 	}
 	db.cond = sync.NewCond(&db.mu)
+	db.idle = sync.NewCond(&db.queueMu)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
@@ -122,8 +136,6 @@ func Open(dir string, opts *Options) (*DB, error) {
 		}
 		return nil, err
 	}
-	db.committer.Add(1)
-	go db.commitLoop()
 	db.workers.Add(2)
 	go db.flushLoop()
 	go db.compactLoop()
@@ -173,22 +185,19 @@ func (db *DB) recover() error {
 	}
 	db.mem = newMemtable()
 	seq := m.LastSeq
-	torn, gap := false, false
 	for _, n := range logs {
-		t, err := replayWAL(logPath(db.dir, n), func(first uint64, ops []op) {
-			// A torn frame may only be the last thing ever written. Logs
-			// after it must be empty, as when recovery itself crashed.
-			gap = gap || torn
+		err := replayWAL(logPath(db.dir, n), n, func(first uint64, ops []op) error {
+			// Only the end of the last log may be missing.
+			if first != seq+1 {
+				return fmt.Errorf("%w: log %d starts at write %d, but the last one found before it is %d", ErrCorrupt, n, first, seq)
+			}
 			db.apply(first, ops)
-			seq = max(seq, first+uint64(len(ops))-1)
+			seq += uint64(len(ops))
+			return nil
 		})
 		if err != nil {
 			return err
 		}
-		if gap {
-			return fmt.Errorf("%w: a log before %d is damaged", ErrCorrupt, n)
-		}
-		torn = torn || t
 	}
 	db.visible.Store(seq)
 
@@ -201,7 +210,7 @@ func (db *DB) recover() error {
 		}
 	}
 	num := db.newFileNum()
-	if db.log, err = createWAL(logPath(db.dir, num), num); err != nil {
+	if db.log, err = createWAL(logPath(db.dir, num), num, db.logFill()); err != nil {
 		closeTables(added)
 		return err
 	}
@@ -211,7 +220,20 @@ func (db *DB) recover() error {
 		db.log.close()
 		return err
 	}
-	return db.removeOldLogs(num)
+	for _, n := range logs {
+		if err := os.Remove(logPath(db.dir, n)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// logFill is the size a log gets in advance.
+func (db *DB) logFill() int64 {
+	if db.opts.NoSync {
+		return 0
+	}
+	return db.opts.MemtableBytes
 }
 
 // cleanDir deletes files left behind by a crash and returns the logs to replay.
@@ -281,73 +303,78 @@ func (db *DB) submit(r *writeRequest) error {
 	if err := r.batch.validate(); err != nil {
 		return err
 	}
-	r.done = make(chan error, 1)
-	db.inflight.Add(1)
-	defer db.inflight.Add(-1)
-	select {
-	case db.writes <- r:
-		return <-r.done
-	case <-db.closing:
+	r.done = make(chan outcome, 1)
+	db.queueMu.Lock()
+	if db.closing {
+		db.queueMu.Unlock()
 		return ErrClosed
 	}
-}
-
-// commitLoop is the only writer. While one fsync runs, other writers queue up;
-// the next round takes all of them and pays for a single fsync.
-func (db *DB) commitLoop() {
-	defer db.committer.Done()
-	for {
-		select {
-		case r := <-db.writes:
-			db.commitGroup(db.gather(r))
-		case <-db.closing:
-			return
+	db.queue = append(db.queue, r)
+	if db.awaited > 0 && len(db.queue) >= db.awaited {
+		db.awaited = 0
+		db.arrived <- struct{}{}
+	}
+	lead := !db.leading
+	db.leading = true
+	db.queueMu.Unlock()
+	if !lead {
+		if o := <-r.done; !o.lead {
+			return o.err
 		}
 	}
+
+	// This write is the first in the queue, so it belongs to the group.
+	db.commitGroup(db.gather())
+	db.queueMu.Lock()
+	if len(db.queue) > 0 {
+		db.queue[0].done <- outcome{lead: true}
+	} else {
+		db.leading = false
+		db.idle.Broadcast()
+	}
+	db.queueMu.Unlock()
+	return (<-r.done).err
 }
 
-// gather collects the writes that share the next fsync. The writers released
-// by the last one are often about to write again. Starting without them would
-// split the writers into two halves that take turns, so gather waits for as
-// many writers as were active before, but for no more than a tenth of an
+// gather takes the writes that share the next fsync. The writers released by
+// the last one are often about to write again. Starting without them would
+// split the writers into two halves that take turns, so the leader waits for
+// as many writes as were pending before, but for no more than a tenth of an
 // fsync. A lone writer never waits.
-func (db *DB) gather(first *writeRequest) []*writeRequest {
-	group := []*writeRequest{first}
-	if db.opts.NoGroupCommit {
-		return group
-	}
-	size := first.batch.size()
-	var timeout <-chan time.Time
-	for len(group) < maxGroup && size < maxGroupBytes {
-		var r *writeRequest
+func (db *DB) gather() []*writeRequest {
+	db.queueMu.Lock()
+	defer db.queueMu.Unlock()
+	if len(db.queue) < db.expected && !db.opts.NoGroupCommit {
+		db.awaited = db.expected
+		db.queueMu.Unlock()
+		timer := time.NewTimer(db.lastSync / 10)
 		select {
-		case r = <-db.writes:
-		default:
-			if len(group) >= db.expected || db.lastSync == 0 {
-				return group
-			}
-			if timeout == nil {
-				timer := time.NewTimer(db.lastSync / 10)
-				defer timer.Stop()
-				timeout = timer.C
-			}
+		case <-db.arrived:
+		case <-timer.C:
+		}
+		timer.Stop()
+		db.queueMu.Lock()
+		if db.awaited == 0 { // the writes may have arrived after the timeout
 			select {
-			case r = <-db.writes:
-			case <-timeout:
-				return group
-			case <-db.closing:
-				return group
+			case <-db.arrived:
+			default:
 			}
 		}
-		group = append(group, r)
-		size += r.batch.size()
+		db.awaited = 0
 	}
+	n, size := 1, db.queue[0].batch.size()
+	for !db.opts.NoGroupCommit && n < min(len(db.queue), maxGroup) && size < maxGroupBytes {
+		size += db.queue[n].batch.size()
+		n++
+	}
+	group := slices.Clone(db.queue[:n])
+	db.queue = slices.Delete(db.queue, 0, n)
 	return group
 }
 
 func reply(group []*writeRequest, err error) {
 	for _, r := range group {
-		r.done <- err
+		r.done <- outcome{err: err}
 	}
 }
 
@@ -365,7 +392,7 @@ func (db *DB) commitGroup(group []*writeRequest) {
 	for _, r := range group {
 		if r.txn {
 			if err := db.checkConflicts(r, written); err != nil {
-				r.done <- err
+				r.done <- outcome{err: err}
 				continue
 			}
 		}
@@ -393,7 +420,9 @@ func (db *DB) commitGroup(group []*writeRequest) {
 	if !db.opts.NoSync {
 		db.stats.Syncs.Add(1)
 		db.lastSync = time.Since(start)
-		db.expected = int(db.inflight.Load())
+		db.queueMu.Lock()
+		db.expected = min(len(group)+len(db.queue), maxGroup)
+		db.queueMu.Unlock()
 	}
 	db.stats.Commits.Add(int64(len(accepted)))
 	for i, r := range accepted {
@@ -457,7 +486,14 @@ func (db *DB) rotateLog() (*wal, error) {
 		}
 	}
 	num := db.newFileNum()
-	next, err := createWAL(logPath(db.dir, num), num)
+	var next *wal
+	var err error
+	if db.spareLog != 0 {
+		next, err = reuseWAL(logPath(db.dir, db.spareLog), logPath(db.dir, num), num)
+		db.spareLog = 0
+	} else {
+		next, err = createWAL(logPath(db.dir, num), num, db.logFill())
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -466,6 +502,7 @@ func (db *DB) rotateLog() (*wal, error) {
 		return nil, err
 	}
 	db.log.close()
+	db.oldLogs = append(db.oldLogs, db.log.num)
 	return next, nil
 }
 
@@ -615,10 +652,14 @@ func (db *DB) Close() error {
 		return ErrClosed
 	}
 	db.closed = true
-	close(db.closing)
 	db.cond.Broadcast()
 	db.mu.Unlock()
-	db.committer.Wait()
+	db.queueMu.Lock()
+	db.closing = true
+	for db.leading {
+		db.idle.Wait()
+	}
+	db.queueMu.Unlock()
 	db.workers.Wait()
 
 	err := errors.Join(db.fatal, db.log.file.Sync(), db.log.close())

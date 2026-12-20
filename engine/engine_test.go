@@ -223,13 +223,12 @@ func TestTornLog(t *testing.T) {
 			b.Put([]byte(fmt.Sprintf("b%02d-%d", i, j)), []byte("value"))
 		}
 		check(t, db.Write(b))
-		info, err := os.Stat(path)
-		check(t, err)
-		ends = append(ends, info.Size())
+		ends = append(ends, db.log.size)
 	}
 	check(t, db.Close())
 	log, err := os.ReadFile(path)
 	check(t, err)
+	log = log[:ends[batches-1]]
 	man, err := os.ReadFile(manifestPath(src))
 	check(t, err)
 
@@ -420,6 +419,7 @@ func TestCloseDuringWrites(t *testing.T) {
 		db := mustOpen(t, dir, tiny)
 		var mu sync.Mutex
 		acked := map[string]bool{}
+		closed := make(chan error, 1)
 		var wg sync.WaitGroup
 		for g := range 8 {
 			wg.Add(1)
@@ -438,14 +438,13 @@ func TestCloseDuringWrites(t *testing.T) {
 					n := len(acked)
 					mu.Unlock()
 					if n == 2000 {
-						go db.Close()
+						go func() { closed <- db.Close() }()
 					}
 				}
 			}()
 		}
 		wg.Wait()
-		db.committer.Wait()
-		db.workers.Wait()
+		check(t, <-closed)
 		db = mustOpen(t, dir, tiny)
 		for k := range acked {
 			if _, err := db.Get([]byte(k)); err != nil {
@@ -454,6 +453,62 @@ func TestCloseDuringWrites(t *testing.T) {
 		}
 		check(t, db.Close())
 	}
+}
+
+// TestReusedLog checks that recovery ignores the frames a reused log holds from
+// its past, even those that line up exactly with the end of the new ones.
+func TestReusedLog(t *testing.T) {
+	dir := t.TempDir()
+	write := func(w *wal, first uint64, n int) {
+		for i := range n {
+			w.add(first+uint64(i), []op{{kind: kindPut, key: []byte("key"), value: []byte("value")}})
+		}
+		check(t, w.commit(true))
+		check(t, w.close())
+	}
+	w, err := createWAL(logPath(dir, 7), 7, 1000)
+	check(t, err)
+	write(w, 1, 20)
+	w, err = reuseWAL(logPath(dir, 7), logPath(dir, 9), 9)
+	check(t, err)
+	write(w, 21, 5)
+	var got []uint64
+	check(t, replayWAL(logPath(dir, 9), 9, func(first uint64, _ []op) error {
+		got = append(got, first)
+		return nil
+	}))
+	if !slices.Equal(got, []uint64{21, 22, 23, 24, 25}) {
+		t.Fatalf("recovered %v", got)
+	}
+}
+
+// TestLostLogIsDetected damages a log that is not the last one. Opening must
+// fail, because later writes would otherwise survive without earlier ones.
+func TestLostLogIsDetected(t *testing.T) {
+	dir := t.TempDir()
+	for num := uint64(1); num <= 2; num++ {
+		w, err := createWAL(logPath(dir, num), num, 0)
+		check(t, err)
+		for i := range uint64(3) {
+			w.add(3*(num-1)+i+1, []op{{kind: kindPut, key: []byte{byte(num), byte(i)}}})
+		}
+		check(t, w.commit(true))
+		check(t, w.close())
+	}
+	intact, err := os.ReadFile(logPath(dir, 1))
+	check(t, err)
+	check(t, os.WriteFile(logPath(dir, 1), intact[:len(intact)-1], 0o644))
+	if _, err := Open(dir, nil); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("Open returned %v", err)
+	}
+	check(t, os.WriteFile(logPath(dir, 1), intact, 0o644))
+	db := mustOpen(t, dir, Options{})
+	n := 0
+	check(t, db.Scan(nil, nil, func(_, _ []byte) bool { n++; return true }))
+	if n != 6 {
+		t.Fatalf("recovered %d keys", n)
+	}
+	check(t, db.Close())
 }
 
 func TestBloomFalsePositives(t *testing.T) {
