@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 type Options struct {
@@ -74,7 +75,13 @@ type DB struct {
 	logNum     uint64
 	flushedSeq uint64
 
-	log       *wal // owned by the committer
+	inflight atomic.Int64 // writers inside submit
+
+	// Owned by the committer.
+	log      *wal
+	lastSync time.Duration
+	expected int // writers active at the end of the last sync
+
 	writes    chan *writeRequest
 	closing   chan struct{}
 	committer sync.WaitGroup
@@ -275,6 +282,8 @@ func (db *DB) submit(r *writeRequest) error {
 		return err
 	}
 	r.done = make(chan error, 1)
+	db.inflight.Add(1)
+	defer db.inflight.Add(-1)
 	select {
 	case db.writes <- r:
 		return <-r.done
@@ -288,26 +297,52 @@ func (db *DB) submit(r *writeRequest) error {
 func (db *DB) commitLoop() {
 	defer db.committer.Done()
 	for {
-		var group []*writeRequest
 		select {
 		case r := <-db.writes:
-			group = append(group, r)
+			db.commitGroup(db.gather(r))
 		case <-db.closing:
 			return
 		}
-		size := group[0].batch.size()
-	gather:
-		for !db.opts.NoGroupCommit && len(group) < maxGroup && size < maxGroupBytes {
+	}
+}
+
+// gather collects the writes that share the next fsync. The writers released
+// by the last one are often about to write again. Starting without them would
+// split the writers into two halves that take turns, so gather waits for as
+// many writers as were active before, but for no more than a tenth of an
+// fsync. A lone writer never waits.
+func (db *DB) gather(first *writeRequest) []*writeRequest {
+	group := []*writeRequest{first}
+	if db.opts.NoGroupCommit {
+		return group
+	}
+	size := first.batch.size()
+	var timeout <-chan time.Time
+	for len(group) < maxGroup && size < maxGroupBytes {
+		var r *writeRequest
+		select {
+		case r = <-db.writes:
+		default:
+			if len(group) >= db.expected || db.lastSync == 0 {
+				return group
+			}
+			if timeout == nil {
+				timer := time.NewTimer(db.lastSync / 10)
+				defer timer.Stop()
+				timeout = timer.C
+			}
 			select {
-			case r := <-db.writes:
-				group = append(group, r)
-				size += r.batch.size()
-			default:
-				break gather
+			case r = <-db.writes:
+			case <-timeout:
+				return group
+			case <-db.closing:
+				return group
 			}
 		}
-		db.commitGroup(group)
+		group = append(group, r)
+		size += r.batch.size()
 	}
+	return group
 }
 
 func reply(group []*writeRequest, err error) {
@@ -346,6 +381,7 @@ func (db *DB) commitGroup(group []*writeRequest) {
 	if len(accepted) == 0 {
 		return
 	}
+	start := time.Now()
 	if err := db.log.commit(!db.opts.NoSync); err != nil {
 		// After a failed write or fsync the state of the log is unknown, so
 		// no later write may be acknowledged.
@@ -356,6 +392,8 @@ func (db *DB) commitGroup(group []*writeRequest) {
 	}
 	if !db.opts.NoSync {
 		db.stats.Syncs.Add(1)
+		db.lastSync = time.Since(start)
+		db.expected = int(db.inflight.Load())
 	}
 	db.stats.Commits.Add(int64(len(accepted)))
 	for i, r := range accepted {
